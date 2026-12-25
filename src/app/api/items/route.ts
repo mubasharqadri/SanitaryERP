@@ -7,6 +7,7 @@ import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
 import { audit } from "@/lib/posting";
 import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
+import { toPublicCatalogItem } from "@/lib/catalog";
 
 export async function stockMap(scopeUser?: ScopedUser): Promise<Record<number, { stock: number; sold30: number; soldTotal: number }>> {
   const itemScope = scopeUser ? scopedWhere(scopeUser, items.companyId, items.branchId, { allowCompanyWide: true }) : undefined;
@@ -52,7 +53,14 @@ export async function GET(req: Request) {
   if (category) conds.push(eq(items.category, category));
   const rows = await db.select().from(items).where(conds.length ? and(...conds) : undefined).orderBy(items.name);
   const sm = await stockMap(scopeUser);
-  const out = rows.map((r) => ({ ...r, stock: Math.round((sm[r.id]?.stock ?? num(r.openingStock)) * 100) / 100, sold30: sm[r.id]?.sold30 ?? 0, soldTotal: sm[r.id]?.soldTotal ?? 0 }));
+  const out = rows.map((r) => {
+    const stock = {
+      stock: Math.round((sm[r.id]?.stock ?? num(r.openingStock)) * 100) / 100,
+      sold30: sm[r.id]?.sold30 ?? 0,
+      soldTotal: sm[r.id]?.soldTotal ?? 0,
+    };
+    return publicMode ? toPublicCatalogItem(r, stock) : { ...r, ...stock };
+  });
   const cats = [...new Set(rows.map((r) => r.category))];
   return NextResponse.json({ items: out, categories: cats });
 }

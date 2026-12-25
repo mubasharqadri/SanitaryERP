@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
-import { db } from "@/db";
-import { items, parties, documents, documentLines, vouchers, voucherLines, accounts, permissions, sequences, salesmen } from "@/db/schema";
+import { db, type DbExecutor } from "@/db";
+import { items, parties, documents, documentLines, accounts, permissions, salesmen } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
-import { getSessionUser, MENU_KEYS, can, type SessionUser } from "@/lib/auth";
+import { getSessionUser, can } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
-import { num, todayISO, periodOf, docNoFor } from "@/lib/utils";
+import { num, todayISO } from "@/lib/utils";
 import { nextDocNo, postStock, postFinancialVoucher, audit } from "@/lib/posting";
+import { resolveWriteScope, scopedWhere, type ScopedUser } from "@/lib/scope";
 
 /* =====================================================================
    Bulk Data Transfer — CSV import + downloadable templates
@@ -96,6 +97,9 @@ export async function GET(req: Request) {
   }
 
   if (url.searchParams.get("action") === "template") {
+    if (user.role !== "admin" && !(await can(user, "data_upload", "view"))) {
+      return NextResponse.json({ error: "You do not have download permission" }, { status: 403 });
+    }
     const t = TEMPLATES[entity] ?? TEMPLATES.item;
     const csv = [t.headers.join(","), t.sample.map(csvEscape).join(",")].join("\n");
     return new NextResponse(csv, {
@@ -109,34 +113,19 @@ export async function GET(req: Request) {
   return NextResponse.json({ error: "Unknown action" }, { status: 400 });
 }
 
-async function partyIdByName(name: string, type: string): Promise<number | null> {
+async function partyIdByName(name: string, type: string, user: ScopedUser, executor: DbExecutor = db): Promise<number | null> {
   if (!name) return null;
-  const rows = await db.select().from(parties).where(and(eq(parties.name, name.trim()), eq(parties.type, type)));
+  const scope = scopedWhere(user, parties.companyId, parties.branchId, { allowCompanyWide: true });
+  const rows = await executor.select().from(parties)
+    .where(and(eq(parties.name, name.trim()), eq(parties.type, type), scope));
   return rows[0]?.id ?? null;
 }
-async function itemIdByCode(code: string): Promise<number | null> {
+async function itemIdByCode(code: string, user: ScopedUser, executor: DbExecutor = db): Promise<number | null> {
   if (!code) return null;
-  const rows = await db.select().from(items).where(eq(items.code, code.trim()));
+  const scope = scopedWhere(user, items.companyId, items.branchId, { allowCompanyWide: true });
+  const rows = await executor.select().from(items).where(and(eq(items.code, code.trim()), scope));
   return rows[0]?.id ?? null;
 }
-async function accountIdByCode(code: string): Promise<number | null> {
-  if (!code) return null;
-  const rows = await db.select().from(accounts).where(eq(accounts.code, code.trim()));
-  return rows[0]?.id ?? null;
-}
-
-async function nextSeq(prefix: string, date: string) {
-  const period = periodOf(date);
-  const rows = await db.select().from(sequences).where(and(eq(sequences.prefix, prefix), eq(sequences.period, period)));
-  if (!rows[0]) {
-    await db.insert(sequences).values({ prefix, period, lastNo: 1 });
-    return 1;
-  }
-  const n = rows[0].lastNo + 1;
-  await db.update(sequences).set({ lastNo: n }).where(eq(sequences.id, rows[0].id));
-  return n;
-}
-
 function parseCsv(text: string): string[][] {
   const rows: string[][] = [];
   let cur: string[] = [], val = "", inQ = false;
@@ -159,9 +148,6 @@ const STOCK_DIR: Record<string, "in" | "out" | "none"> = {
   SINV: "out", POS: "out", PINV: "in", SRET: "in", PRET: "out", ADJ: "in",
   QUOT: "none", SO: "none", PO: "none",
 };
-const DOC_PREFIX: Record<string, string> = {
-  SINV: "INV", PINV: "PINV", SRET: "SR", PRET: "PR", SO: "SO", PO: "PO", QUOT: "QT", ADJ: "ADJ", POS: "POS",
-};
 const PARTY_OF: Record<string, string> = {
   SINV: "customer", POS: "customer", SRET: "customer", QUOT: "customer", SO: "customer",
   PINV: "vendor", PRET: "vendor", PO: "vendor", ADJ: "customer",
@@ -174,6 +160,13 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "You do not have upload permission. Ask an admin to grant it under Permissions." }, { status: 403 });
   }
   await ensureSeed();
+  let writeScope;
+  try {
+    writeScope = await resolveWriteScope(user as ScopedUser);
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch scope" }, { status: 400 });
+  }
+  const scopedUser = user as ScopedUser;
 
   const form = await req.formData();
   const entity = String(form.get("entity") ?? "item");
@@ -214,7 +207,8 @@ export async function POST(req: Request) {
         if (entity === "item") {
           const code = col(r, "code");
           if (!code) throw new Error("code required");
-          const exists = await db.select().from(items).where(eq(items.code, code)).limit(1);
+          const itemScope = scopedWhere(scopedUser, items.companyId, items.branchId, { allowCompanyWide: true });
+          const exists = await db.select().from(items).where(and(eq(items.code, code), itemScope)).limit(1);
           const vals = {
             code, barcode: col(r, "barcode") || null, name: col(r, "name") || code,
             category: col(r, "category") || "General", brand: col(r, "brand") || null,
@@ -229,14 +223,15 @@ export async function POST(req: Request) {
             pictures: col(r, "pictures") || null, documents: col(r, "documents") || null,
             active: !/^(false|0|no)$/i.test(col(r, "active")),
           };
-          if (exists[0]) await db.update(items).set(vals).where(eq(items.id, exists[0].id));
-          else await db.insert(items).values(vals);
+          if (exists[0]) await db.update(items).set(vals).where(and(eq(items.id, exists[0].id), itemScope));
+          else await db.insert(items).values({ ...vals, companyId: writeScope.companyId, branchId: writeScope.branchId });
         } else if (entity === "salesman") {
           await db.insert(salesmen).values({
             name: col(r, "name") || "Unnamed", phone: col(r, "phone") || null,
             area: col(r, "area") || null, commissionRate: String(num(col(r, "commissionRate"))),
             active: !/^(false|0|no)$/i.test(col(r, "active")),
             pictures: col(r, "pictures") || null, documents: col(r, "documents") || null,
+            companyId: writeScope.companyId, branchId: writeScope.branchId,
           } as never);
         } else if (entity === "customer" || entity === "vendor") {
           await db.insert(parties).values({
@@ -248,8 +243,9 @@ export async function POST(req: Request) {
             salesTaxRegistered: /^(true|1|yes)$/i.test(col(r, "salesTaxRegistered")),
             openingBalance: String(num(col(r, "openingBalance"))),
             creditLimit: String(num(col(r, "creditLimit"))),
-            pictures: col(r, "pictures") || null, documents: col(r, "documents") || null,
-          } as never);
+            contactPic: col(r, "pictures") || null, documents: col(r, "documents") || null,
+            companyId: writeScope.companyId, branchId: writeScope.branchId,
+          });
         } else {
           await db.insert(accounts).values({
             code: col(r, "code"), name: col(r, "name") || col(r, "code"),
@@ -259,6 +255,7 @@ export async function POST(req: Request) {
             prevYearDebit: String(num(col(r, "prevYearDebit"))),
             prevYearCredit: String(num(col(r, "prevYearCredit"))),
             active: !/^(false|0|no)$/i.test(col(r, "active")),
+            companyId: writeScope.companyId, branchId: writeScope.branchId,
           });
         }
         ok++;
@@ -284,64 +281,68 @@ export async function POST(req: Request) {
     const first = rows[0];
     const rowNo = dataRows.indexOf(first) + 2;
     try {
-      const date = col(first, "date") || todayISO();
-      const party = await partyIdByName(col(first, "partyName"), PARTY_OF[docType] ?? "customer");
-      const docNo = docNoFor(DOC_PREFIX[docType] ?? docType, date, await nextSeq(DOC_PREFIX[docType] ?? docType, date));
+      await db.transaction(async (tx) => {
+        const date = col(first, "date") || todayISO();
+        const party = await partyIdByName(col(first, "partyName"), PARTY_OF[docType] ?? "customer", scopedUser, tx);
+        const docNo = await nextDocNo(docType, date, tx);
 
-      const dRows = await db.insert(documents).values({
-        docType, docNo, date, partyId: party,
-        subtotal: "0", grandTotal: "0", paidAmount: String(num(col(first, "paidAmount"))),
-        paymentMode: col(first, "paymentMode") || "credit",
-        salesTaxRate: String(num(col(first, "salesTaxRate")) || 18),
-        aitSection: col(first, "aitSection") || "goods",
-        buyerFilerStatus: col(first, "buyerFilerStatus") || "filer",
-        transportCharges: String(num(col(first, "transportCharges"))),
-        laborCharges: String(num(col(first, "laborCharges"))),
-        validUntil: col(first, "validUntil") || null,
-        notes: col(first, "notes") || `Imported from CSV`,
-        documents: col(first, "documents") || null,
-        status: docType === "SO" || docType === "PO" ? "Open" : "Posted",
-        fbrStatus: ["SINV", "POS", "SRET"].includes(docType) ? "not_synced" : "not_required",
-        createdBy: user.id,
-      }).returning();
-      const doc = dRows[0];
-
-      let subtotal = 0;
-      const plines: Array<{ itemId: number | null; qty: number; rate: number; returnCondition?: string }> = [];
-      for (const r of rows) {
-        const it = await itemIdByCode(col(r, "itemCode"));
-        if (!it) throw new Error(`item "${col(r, "itemCode")}" not found`);
-        const qty = num(col(r, "qty")), rate = num(col(r, "rate")), dPct = num(col(r, "discountPct"));
-        const amount = Math.round((qty * rate - (qty * rate * dPct) / 100) * 100) / 100;
-        subtotal += amount;
-        await db.insert(documentLines).values({
-          documentId: doc.id, itemId: it, qty: String(qty), rate: String(rate),
-          discountPct: String(dPct), amount: String(amount),
-          returnCondition: col(r, "returnCondition") || "normal",
-        });
-        plines.push({ itemId: it, qty, rate, returnCondition: col(r, "returnCondition") || "normal" });
-      }
-
-      const taxable = subtotal + num(col(first, "transportCharges")) + num(col(first, "laborCharges"));
-      const stRate = num(col(first, "salesTaxRate")) || 18;
-      const salesTax = Math.round(((taxable * stRate) / 100) * 100) / 100;
-      const grand = Math.round((taxable + salesTax) * 100) / 100;
-
-      await db.update(documents).set({
-        subtotal: String(Math.round(subtotal * 100) / 100),
-        salesTax: String(salesTax), grandTotal: String(grand),
-      }).where(eq(documents.id, doc.id));
-
-      const dir = STOCK_DIR[docType] ?? "none";
-      await postStock(doc.id, docType, date, null, plines, dir, `${docType} ${docNo}`);
-      if (docType !== "QUOT" && docType !== "SO" && docType !== "PO") {
-        await postFinancialVoucher({
-          docId: doc.id, docType, docNo, date, partyId: party,
-          grandTotal: grand, paidAmount: num(col(first, "paidAmount")),
+        const dRows = await tx.insert(documents).values({
+          docType, docNo, date, partyId: party,
+          subtotal: "0", grandTotal: "0", paidAmount: String(num(col(first, "paidAmount"))),
           paymentMode: col(first, "paymentMode") || "credit",
-          salesTax, furtherTax: 0, aitAmount: 0, createdBy: user.id, companyId: null, currencyId: null,
-        });
-      }
+          salesTaxRate: String(num(col(first, "salesTaxRate")) || 18),
+          aitSection: col(first, "aitSection") || "goods",
+          buyerFilerStatus: col(first, "buyerFilerStatus") || "filer",
+          transportCharges: String(num(col(first, "transportCharges"))),
+          laborCharges: String(num(col(first, "laborCharges"))),
+          validUntil: col(first, "validUntil") || null,
+          notes: col(first, "notes") || `Imported from CSV`,
+          documents: col(first, "documents") || null,
+          status: docType === "SO" || docType === "PO" ? "Open" : "Posted",
+          fbrStatus: ["SINV", "POS", "SRET"].includes(docType) ? "not_synced" : "not_required",
+          companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
+        }).returning();
+        const doc = dRows[0];
+
+        let subtotal = 0;
+        const plines: Array<{ itemId: number | null; qty: number; rate: number; returnCondition?: string }> = [];
+        for (const r of rows) {
+          const it = await itemIdByCode(col(r, "itemCode"), scopedUser, tx);
+          if (!it) throw new Error(`item "${col(r, "itemCode")}" not found`);
+          const qty = num(col(r, "qty")), rate = num(col(r, "rate")), dPct = num(col(r, "discountPct"));
+          const amount = Math.round((qty * rate - (qty * rate * dPct) / 100) * 100) / 100;
+          subtotal += amount;
+          await tx.insert(documentLines).values({
+            documentId: doc.id, itemId: it, qty: String(qty), rate: String(rate),
+            discountPct: String(dPct), amount: String(amount),
+            returnCondition: col(r, "returnCondition") || "normal",
+          });
+          plines.push({ itemId: it, qty, rate, returnCondition: col(r, "returnCondition") || "normal" });
+        }
+
+        const taxable = subtotal + num(col(first, "transportCharges")) + num(col(first, "laborCharges"));
+        const stRate = num(col(first, "salesTaxRate")) || 18;
+        const salesTax = Math.round(((taxable * stRate) / 100) * 100) / 100;
+        const grand = Math.round((taxable + salesTax) * 100) / 100;
+
+        await tx.update(documents).set({
+          subtotal: String(Math.round(subtotal * 100) / 100),
+          salesTax: String(salesTax), grandTotal: String(grand),
+        }).where(eq(documents.id, doc.id));
+
+        const dir = STOCK_DIR[docType] ?? "none";
+        await postStock(doc.id, docType, date, null, plines, dir, `${docType} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
+        if (docType !== "QUOT" && docType !== "SO" && docType !== "PO") {
+          await postFinancialVoucher({
+            docId: doc.id, docType, docNo, date, partyId: party,
+            grandTotal: grand, paidAmount: num(col(first, "paidAmount")),
+            paymentMode: col(first, "paymentMode") || "credit",
+            salesTax, furtherTax: 0, aitAmount: 0, createdBy: user.id,
+            companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: null,
+          }, tx);
+        }
+        await audit(user.id, user.username, "import", `documents:${docType}`, String(doc.id), { docNo, rows: rows.length }, tx);
+      });
       ok++;
     } catch (e) {
       errors.push(`Row ${rowNo}: ${e instanceof Error ? e.message : "failed"}`);
@@ -353,7 +354,7 @@ export async function POST(req: Request) {
 }
 
 export async function PUT(req: Request) {
-  const user: SessionUser = (await getSessionUser())!;
+  const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   if (user.role !== "admin") return NextResponse.json({ error: "Admin only" }, { status: 403 });
   const body = await req.json();

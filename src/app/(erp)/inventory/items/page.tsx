@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
 import { api, useApi, PageHead, Btn, Field, inputCls, SearchInput, Table, Badge, Modal, money, useToast, MultiFileUploader, MultiImageUploader } from "@/components/erp";
+import { UploadedImage } from "@/components/UploadedImage";
 
 type Item = {
   id: number; code: string; barcode: string | null; name: string; category: string; brand: string | null;
@@ -47,7 +48,7 @@ export default function ItemsPage() {
               <td className="px-3 py-2 font-medium">
                 <div className="flex items-center gap-2">
                   <div className="h-8 w-8 shrink-0 overflow-hidden rounded-md border bg-slate-100 grid place-items-center text-xs">
-                    {i.pictures ? <img src={i.pictures.split(",")[0]} alt="" className="h-full w-full object-cover" /> : "📦"}
+                    {i.pictures ? <UploadedImage src={i.pictures.split(",")[0]} alt="" width={32} height={32} className="h-full w-full object-cover" /> : "📦"}
                   </div>
                   <span>{i.name}</span>{i.featured && <span title="Featured">⭐</span>}
                   {i.pictures && i.pictures.split(",").filter(Boolean).length > 1 && (
@@ -133,7 +134,7 @@ export default function ItemsPage() {
                 <div className="flex flex-wrap gap-2">
                   {viewItem.pictures.split(",").filter(Boolean).map((p, idx) => (
                     <a key={idx} href={p} target="_blank" rel="noreferrer">
-                      <img src={p} alt={`p${idx}`} className="h-24 w-24 rounded-lg border object-cover hover:opacity-80" />
+                      <UploadedImage src={p} alt={`p${idx}`} width={96} height={96} className="h-24 w-24 rounded-lg border object-cover hover:opacity-80" />
                     </a>
                   ))}
                 </div>

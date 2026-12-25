@@ -11,10 +11,10 @@ import { validateNTN, validateSTRN } from "@/lib/tax";
    Law: SRO 709(I)/2025, SRO 69(I)/2025, Rule 150Q — real-time reporting
    of sales-tax invoices to FBR (PRAL/IRIS APIs). Every compliant invoice
    carries a centrally-issued FBR Invoice Number (IRN) + verifiable QR.
-   This module builds the FBR payload, enforces mandatory-field checks,
-   and submits via the configured PRAL endpoint. When no production token
-   is configured it runs against the built-in sandbox simulator so the
-   full compliance flow (USIN → IRN → QR → log) works out of the box.
+   This module builds the FBR payload and enforces mandatory-field checks.
+   Sandbox mode uses the built-in simulator so the validation flow
+   (USIN → IRN → QR → log) works out of the box. Production mode fails
+   closed until a verified PRAL connector is implemented and configured.
    ===================================================================== */
 
 export const FBR_DOC_TYPES = ["SINV", "POS", "SRET"] as const;
@@ -113,7 +113,8 @@ export async function buildFbrPayload(docId: number): Promise<{ payload: FbrPayl
       if (it[0]?.hsCode) hs = it[0].hsCode;
     }
     const value = num(l.amount);
-    const taxAmount = Math.round(((value * num(doc.salesTaxRate)) / 100) * 100) / 100;
+    const taxRate = num(l.salesTaxRate);
+    const taxAmount = roundTax((value * taxRate) / 100);
     itemsOut.push({
       hsCode: hs,
       description: (l.description ?? "Item").slice(0, 120),
@@ -121,7 +122,7 @@ export async function buildFbrPayload(docId: number): Promise<{ payload: FbrPayl
       unit: l.unit ?? "PCS",
       rate: num(l.rate),
       value,
-      taxRate: num(doc.salesTaxRate),
+      taxRate,
       taxAmount,
     });
   }
@@ -187,16 +188,25 @@ export type FbrSubmitResult =
   | { ok: false; errors: string[]; warnings: string[] };
 
 /**
- * Submit to FBR. Uses the live PRAL endpoint when a production token is
- * configured; otherwise the built-in sandbox simulator (identical request
- * validation + IRN/QR issuance) so compliance flow is testable end-to-end.
+ * Submit to FBR. The built-in simulator is restricted to sandbox mode.
+ * Production mode fails closed until a verified PRAL connector is configured;
+ * it must never issue a simulated IRN and label it as a live submission.
  */
 export async function submitToFbr(p: FbrPayload, settings: FbrSettings): Promise<FbrSubmitResult> {
   const { errors, warnings } = validateFbrPayload(p);
   if (errors.length) return { ok: false, errors, warnings };
 
-  const live = settings.environment === "production" && !!settings.apiToken;
-  void live; // live PRAL POST would go here with settings.apiToken (server-side only)
+  if (settings.environment === "production") {
+    return {
+      ok: false,
+      errors: [
+        settings.apiToken
+          ? "Production FBR submission is not connected to a verified PRAL endpoint. Refusing to issue a simulated IRN."
+          : "Production FBR submission requires a PRAL API token and a verified PRAL connector. Refusing to issue a simulated IRN.",
+      ],
+      warnings,
+    };
+  }
 
   // Sandbox issuance: deterministic IRN from USIN (idempotent re-sync safe)
   const digest = createHash("sha256").update(`FBR|${p.seller.ntn}|${p.usin}`).digest("hex").slice(0, 10).toUpperCase();

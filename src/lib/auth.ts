@@ -5,7 +5,24 @@ import { users, permissions } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 
 const COOKIE = "erp_session";
-const SECRET = process.env.SESSION_SECRET || "sanitary-erp-dev-secret-change-me";
+const SESSION_MAX_AGE = 86400;
+
+function requiredSessionSecret(): string {
+  const secret = process.env.SESSION_SECRET;
+  if (!secret) {
+    throw new Error("SESSION_SECRET is required. Set a long, random value before starting the app.");
+  }
+  if (secret.length < 32) {
+    throw new Error("SESSION_SECRET must contain at least 32 characters.");
+  }
+  return secret;
+}
+
+const SECRET = requiredSessionSecret();
+
+function secureCookieAttribute(): string {
+  return process.env.NODE_ENV === "production" ? "; Secure" : "";
+}
 
 export type SessionUser = {
   id: number;
@@ -40,6 +57,13 @@ export function verifyPassword(password: string, stored: string): boolean {
   }
 }
 
+const DUMMY_PASSWORD_HASH = hashPassword("not-a-valid-login-password");
+
+/** Always perform a password hash comparison, including for unknown or inactive users. */
+export function verifyLoginPassword(password: string, stored?: string): boolean {
+  return verifyPassword(password, stored ?? DUMMY_PASSWORD_HASH);
+}
+
 function sign(payload: string): string {
   return createHmac("sha256", SECRET).update(payload).digest("hex");
 }
@@ -66,7 +90,13 @@ export function decodeSession(token: string | undefined | null): SessionUser | n
 
 export async function getSessionUser(): Promise<SessionUser | null> {
   const jar = await cookies();
-  return decodeSession(jar.get(COOKIE)?.value);
+  const user = decodeSession(jar.get(COOKIE)?.value);
+  if (!user) return null;
+
+  // A signed cookie must not keep working after the account is disabled or removed.
+  const rows = await db.select({ active: users.active, role: users.role }).from(users)
+    .where(and(eq(users.id, user.id), eq(users.active, true))).limit(1);
+  return rows[0] ? { ...user, role: rows[0].role } : null;
 }
 
 export async function requireSessionUser(): Promise<SessionUser> {
@@ -76,11 +106,11 @@ export async function requireSessionUser(): Promise<SessionUser> {
 }
 
 export function sessionCookie(token: string) {
-  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`;
+  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE}${secureCookieAttribute()}`;
 }
 
 export function clearSessionCookie() {
-  return `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+  return `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secureCookieAttribute()}`;
 }
 
 export const MENU_KEYS = [

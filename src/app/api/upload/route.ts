@@ -1,35 +1,52 @@
-import { NextResponse } from "next/server";
-import { writeFile, mkdir } from "fs/promises";
+import { randomBytes } from "crypto";
+import { mkdir, writeFile } from "fs/promises";
 import { join } from "path";
-import { existsSync } from "fs";
+import { NextResponse } from "next/server";
+import { getSessionUser } from "@/lib/auth";
+import { MAX_UPLOAD_BYTES, UPLOAD_EXTENSION_BY_MIME, uploadDirectory } from "@/lib/uploads";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request) {
+  const user = await getSessionUser();
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  const contentLength = Number(req.headers.get("content-length"));
+  // Multipart framing needs some headroom, but this still rejects oversized requests early.
+  if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES + 1024 * 1024) {
+    return NextResponse.json({ error: "File exceeds the 10 MB limit" }, { status: 413 });
+  }
+
   try {
     const data = await req.formData();
-    const file: File | null = data.get("file") as unknown as File;
-    if (!file) {
+    const file = data.get("file");
+    if (!file || typeof file === "string") {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
+    }
+    if (file.size === 0) {
+      return NextResponse.json({ error: "Empty files are not allowed" }, { status: 400 });
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      return NextResponse.json({ error: "File exceeds the 10 MB limit" }, { status: 413 });
+    }
+
+    const mime = file.type.toLowerCase().split(";", 1)[0].trim();
+    const extension = UPLOAD_EXTENSION_BY_MIME[mime];
+    if (!extension) {
+      return NextResponse.json({ error: "This file type is not allowed" }, { status: 415 });
     }
 
     const bytes = await file.arrayBuffer();
     const buffer = Buffer.from(bytes);
+    const uploadsDir = uploadDirectory();
+    await mkdir(uploadsDir, { recursive: true });
 
-    const uploadsDir = join(process.cwd(), "public", "uploads");
-    if (!existsSync(uploadsDir)) {
-      await mkdir(uploadsDir, { recursive: true });
-    }
+    const uniqueName = `${randomBytes(16).toString("hex")}.${extension}`;
+    const filePath = join(/*turbopackIgnore: true*/ uploadsDir, uniqueName);
+    await writeFile(filePath, buffer, { flag: "wx" });
 
-    const cleanName = file.name.replace(/[^a-zA-Z0-9.\-_]/g, "_");
-    const uniqueName = `${Date.now()}_${cleanName}`;
-    const filePath = join(uploadsDir, uniqueName);
-
-    await writeFile(filePath, buffer);
-
-    const fileUrl = `/uploads/${uniqueName}`; // served by /api/uploads/[file] via rewrite
-    return NextResponse.json({ ok: true, url: fileUrl, name: file.name });
-  } catch (e) {
-    return NextResponse.json({ error: e instanceof Error ? e.message : "Upload failed" }, { status: 500 });
+    return NextResponse.json({ ok: true, url: `/uploads/${uniqueName}`, name: file.name });
+  } catch {
+    return NextResponse.json({ error: "Upload failed" }, { status: 500 });
   }
 }

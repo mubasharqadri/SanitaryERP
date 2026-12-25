@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api, useApi, PageHead, Card, Btn, inputCls, useToast } from "@/components/erp";
 
 type Rights = { canUpload: boolean; canDownload: boolean; isAdmin: boolean; entities: string[] };
@@ -29,14 +29,14 @@ export default function DataUploadPage() {
   const [result, setResult] = useState<{ imported: number; failed: number; errors: string[] } | null>(null);
   const { msg, setMsg, toast } = useToast();
 
-  useEffect(() => { if (rights?.entities?.length && !rights.entities.includes(entity)) setEntity("item"); }, [rights, entity]);
+  const selectedEntity = rights?.entities.includes(entity) ? entity : "item";
 
   async function doImport() {
     if (!file) return setMsg("!Choose a CSV file first");
     setBusy(true); setResult(null);
     try {
       const fd = new FormData();
-      fd.append("entity", entity);
+      fd.append("entity", selectedEntity);
       fd.append("file", file);
       const res = await fetch("/api/import", { method: "POST", body: fd });
       const d = await res.json();
@@ -72,7 +72,7 @@ export default function DataUploadPage() {
     <div>
       <PageHead title="📤 Bulk Data Transfer" sub="Migrate master data and transactions from any other software via CSV"
         actions={<>
-          {rights.canDownload && <a href={`/api/import?action=template&entity=${entity}`} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">⬇️ Download Template</a>}
+          {rights.canDownload && <a href={`/api/import?action=template&entity=${selectedEntity}`} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">⬇️ Download Template</a>}
         </>} />
 
       <div className={`mb-4 rounded-xl border p-3 text-sm ${rights.canUpload ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-amber-300 bg-amber-50 text-amber-800"}`}>
@@ -84,11 +84,11 @@ export default function DataUploadPage() {
       <div className="grid gap-4 lg:grid-cols-3">
         <Card>
           <h3 className="mb-3 font-bold">1️⃣ Choose data type</h3>
-          <select className={inputCls} value={entity} onChange={(e) => { setEntity(e.target.value); setResult(null); }}>
+          <select className={inputCls} value={selectedEntity} onChange={(e) => { setEntity(e.target.value); setResult(null); }}>
             {Object.keys(LABELS).map((k) => <option key={k} value={k}>{LABELS[k]}</option>)}
           </select>
           {rights.canDownload && (
-            <a href={`/api/import?action=template&entity=${entity}`} className="mt-3 block rounded-lg bg-indigo-600 py-2 text-center text-sm font-semibold text-white hover:bg-indigo-700">⬇️ Download {entity} template</a>
+            <a href={`/api/import?action=template&entity=${selectedEntity}`} className="mt-3 block rounded-lg bg-indigo-600 py-2 text-center text-sm font-semibold text-white hover:bg-indigo-700">⬇️ Download {selectedEntity} template</a>
           )}
           <div className="mt-3 rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
             <b>How it works</b>
@@ -108,7 +108,7 @@ export default function DataUploadPage() {
               <input type="file" accept=".csv,text/csv" onChange={(e) => setFile(e.target.files?.[0] ?? null)}
                 className="w-full rounded-lg border border-dashed border-slate-300 p-6 text-sm" />
               <div className="mt-3 flex items-center gap-3">
-                <Btn tone="success" onClick={doImport} disabled={busy || !file}>{busy ? "Importing…" : `⬆️ Import ${entity} data`}</Btn>
+                <Btn tone="success" onClick={doImport} disabled={busy || !file}>{busy ? "Importing…" : `⬆️ Import ${selectedEntity} data`}</Btn>
                 {file && <span className="text-xs text-slate-500">{file.name} · {(file.size / 1024).toFixed(1)} KB</span>}
               </div>
             </>

@@ -7,6 +7,7 @@ import { ensureSeed } from "@/lib/seed";
 export async function GET() {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (user.role !== "admin") return NextResponse.json({ error: "Admin only" }, { status: 403 });
   await ensureSeed();
   const data: Record<string, unknown> = { exportedAt: new Date().toISOString(), exportedBy: user.username };
   data.companies = await db.select().from(s.companies);
@@ -28,10 +29,19 @@ export async function GET() {
   data.incentives = await db.select().from(s.incentives);
   data.letterheads = await db.select().from(s.letterheads);
   data.taxSettings = await db.select().from(s.taxSettings);
-  data.fbrSettings = await db.select().from(s.fbrSettings);
+  const fbrRows = await db.select().from(s.fbrSettings);
+  data.fbrSettings = fbrRows.map((row) => {
+    const safeRow: Record<string, unknown> = { ...row };
+    delete safeRow.apiToken;
+    return safeRow;
+  });
   data.fbrLogs = await db.select().from(s.fbrLogs);
   data.auditLog = await db.select().from(s.auditLog);
   return new NextResponse(JSON.stringify(data, null, 2), {
-    headers: { "Content-Type": "application/json", "Content-Disposition": `attachment; filename="sanitary-erp-backup-${new Date().toISOString().slice(0, 10)}.json"` },
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Disposition": `attachment; filename="sanitary-erp-backup-${new Date().toISOString().slice(0, 10)}.json"`,
+      "Cache-Control": "private, no-store",
+    },
   });
 }

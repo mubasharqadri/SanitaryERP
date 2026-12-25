@@ -64,10 +64,6 @@ export async function ensureBranchSeed(): Promise<void> {
 
 /** PK tax + FBR defaults — idempotent, also repairs old placeholder STRN. */
 export async function ensureTaxSeed(): Promise<void> {
-  await db.execute(sql`ALTER TABLE documents DROP CONSTRAINT IF EXISTS documents_type_chk`);
-  await db.execute(sql`ALTER TABLE documents ADD CONSTRAINT documents_type_chk
-    CHECK (doc_type IN ('QUOT','SO','SINV','PO','PINV','SRET','PRET','POS','ADJ'))`);
-
   // Rebrand legacy seed company (safe: only touches the original seed name)
   await db.update(companies).set({ name: "Awami ERP" })
     .where(sql`${companies.name} in ('Al-Noor Sanitary & Tiles', 'Al Noor Sanitary & Tiles')`);
@@ -106,6 +102,14 @@ export async function ensureTaxSeed(): Promise<void> {
 async function runSeed() {
   const existing = await db.select({ id: users.id }).from(users).where(eq(users.username, "admin")).limit(1);
   if (existing.length > 0) return;
+
+  const adminPassword = process.env.SEED_ADMIN_PASSWORD;
+  const cashierPassword = process.env.SEED_CASHIER_PASSWORD;
+  if (!adminPassword || !cashierPassword) {
+    throw new Error("SEED_ADMIN_PASSWORD and SEED_CASHIER_PASSWORD are required when seeding a new database.");
+  }
+  const initialAdminPassword = adminPassword;
+  const initialCashierPassword = cashierPassword;
 
   const curRows = await db.insert(currencies).values([
     { code: "PKR", name: "Pakistani Rupee", symbol: "Rs", rateToBase: "1", isBase: true },
@@ -209,8 +213,8 @@ async function runSeed() {
   ];
   for (const it of catalog) await db.insert(items).values({ ...it, companyId: comp.id, warehouseId: mainWh.id } as never);
 
-  const admin = (await db.insert(users).values({ username: "admin", passwordHash: hashPassword("admin123"), fullName: "Administrator", role: "admin", companyId: comp.id }).returning())[0];
-  const cashier = (await db.insert(users).values({ username: "cashier", passwordHash: hashPassword("cash123"), fullName: "Counter Cashier", role: "cashier", companyId: comp.id, branchId: ho.id }).returning())[0];
+  const admin = (await db.insert(users).values({ username: "admin", passwordHash: hashPassword(initialAdminPassword), fullName: "Administrator", role: "admin", companyId: comp.id }).returning())[0];
+  const cashier = (await db.insert(users).values({ username: "cashier", passwordHash: hashPassword(initialCashierPassword), fullName: "Counter Cashier", role: "cashier", companyId: comp.id, branchId: ho.id }).returning())[0];
   const menuDefaults: Record<string, { v: boolean; c: boolean; e: boolean }> = {
     dashboard: { v: true, c: false, e: false }, customers: { v: true, c: true, e: true },
     items: { v: true, c: false, e: false }, sales: { v: true, c: true, e: false },

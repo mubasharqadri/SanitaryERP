@@ -1,14 +1,18 @@
-import { db } from "@/db";
-import { documents, documentLines, stockLedger, vouchers, voucherLines, accounts, sequences, auditLog, items, fbrLogs } from "@/db/schema";
+import { db, type DbExecutor } from "@/db";
+import { documents, documentLines, stockLedger, vouchers, voucherLines, accounts, sequences, auditLog, fbrLogs } from "@/db/schema";
 import { eq, and, sql } from "drizzle-orm";
 import { num, periodOf, docNoFor, DOC_PREFIX, VOUCHER_PREFIX } from "@/lib/utils";
-import { aitRateFor } from "@/lib/tax";
 
 /** Fallback when the sequence table drifts from real data (restore / manual edit):
  *  recover the highest existing number for this prefix+period so numbering never collides. */
-async function recoverNextNo(table: "documents" | "vouchers", prefix: string, period: string): Promise<number> {
+async function recoverNextNo(
+  table: "documents" | "vouchers",
+  prefix: string,
+  period: string,
+  executor: DbExecutor = db,
+): Promise<number> {
   const col = table === "documents" ? documents.docNo : vouchers.voucherNo;
-  const rows = await db
+  const rows = await executor
     .select({ no: col })
     .from(table === "documents" ? documents : vouchers)
     .where(sql`${col} like ${prefix + "-" + period + "-%"}`);
@@ -20,40 +24,47 @@ async function recoverNextNo(table: "documents" | "vouchers", prefix: string, pe
   return max + 1;
 }
 
-async function allocateNo(table: "documents" | "vouchers", prefix: string, dateStr: string): Promise<string> {
+async function allocateNo(
+  table: "documents" | "vouchers",
+  prefix: string,
+  dateStr: string,
+  executor: DbExecutor = db,
+): Promise<string> {
   const period = periodOf(dateStr);
-  const seqRows = await db.select().from(sequences).where(and(eq(sequences.prefix, prefix), eq(sequences.period, period)));
-  let candidate: number;
-  if (!seqRows[0]) {
-    candidate = await recoverNextNo(table, prefix, period);
-    await db.insert(sequences).values({ prefix, period, lastNo: candidate });
-  } else {
-    candidate = seqRows[0].lastNo + 1;
-    await db.update(sequences).set({ lastNo: candidate }).where(eq(sequences.id, seqRows[0].id));
-  }
-  const no = docNoFor(prefix, dateStr, candidate);
-  const col = table === "documents" ? documents.docNo : vouchers.voucherNo;
-  const clash = await db.select({ id: col }).from(table === "documents" ? documents : vouchers).where(eq(col, no)).limit(1);
-  if (clash[0]) {
-    candidate = await recoverNextNo(table, prefix, period);
-    if (seqRows[0]) await db.update(sequences).set({ lastNo: candidate }).where(eq(sequences.id, seqRows[0].id));
-    return docNoFor(prefix, dateStr, candidate);
-  }
-  return no;
+  return executor.transaction(async (tx) => {
+    // Serialize allocation for this table/prefix/period, including first-time inserts.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${table + ":" + prefix}), hashtext(${period}))`);
+    const seqRows = await tx.select().from(sequences)
+      .where(and(eq(sequences.prefix, prefix), eq(sequences.period, period)));
+    let candidate = seqRows[0] ? seqRows[0].lastNo + 1 : await recoverNextNo(table, prefix, period, tx);
+    const col = table === "documents" ? documents.docNo : vouchers.voucherNo;
+    let no = docNoFor(prefix, dateStr, candidate);
+    const clash = await tx.select({ id: col }).from(table === "documents" ? documents : vouchers).where(eq(col, no)).limit(1);
+    if (clash[0]) {
+      candidate = await recoverNextNo(table, prefix, period, tx);
+      no = docNoFor(prefix, dateStr, candidate);
+    }
+    await tx.insert(sequences).values({ prefix, period, lastNo: candidate })
+      .onConflictDoUpdate({
+        target: [sequences.prefix, sequences.period],
+        set: { lastNo: candidate },
+      });
+    return no;
+  });
 }
 
-export async function nextDocNo(docType: string, dateStr: string): Promise<string> {
+export async function nextDocNo(docType: string, dateStr: string, executor: DbExecutor = db): Promise<string> {
   const prefix = DOC_PREFIX[docType] ?? docType;
-  return allocateNo("documents", prefix, dateStr);
+  return allocateNo("documents", prefix, dateStr, executor);
 }
 
-export async function nextVoucherNo(vType: string, dateStr: string): Promise<string> {
+export async function nextVoucherNo(vType: string, dateStr: string, executor: DbExecutor = db): Promise<string> {
   const prefix = VOUCHER_PREFIX[vType] ?? vType;
-  return allocateNo("vouchers", prefix, dateStr);
+  return allocateNo("vouchers", prefix, dateStr, executor);
 }
 
-export async function accountIdByCode(code: string): Promise<number | null> {
-  const rows = await db.select().from(accounts).where(eq(accounts.code, code)).limit(1);
+export async function accountIdByCode(code: string, executor: DbExecutor = db): Promise<number | null> {
+  const rows = await executor.select().from(accounts).where(eq(accounts.code, code)).limit(1);
   return rows[0]?.id ?? null;
 }
 
@@ -158,10 +169,16 @@ export function round2(n: number) {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
-export async function audit(userId: number | null, username: string | null, action: string, tableName: string, recordId: string, payload: unknown) {
-  try {
-    await db.insert(auditLog).values({ userId, username, action, tableName, recordId, payload: payload as never });
-  } catch { /* ignore */ }
+export async function audit(
+  userId: number | null,
+  username: string | null,
+  action: string,
+  tableName: string,
+  recordId: string,
+  payload: unknown,
+  executor: DbExecutor = db,
+) {
+  await executor.insert(auditLog).values({ userId, username, action, tableName, recordId, payload: payload as never });
 }
 
 /** Post inventory movements for a document. direction: 'out' reduces stock, 'in' adds stock, 'none' skips. */
@@ -174,33 +191,35 @@ export async function postStock(
   direction: "in" | "out" | "none",
   narration: string,
   companyId: number | null = null,
-  branchId: number | null = null
+  branchId: number | null = null,
+  executor: DbExecutor = db,
 ) {
   if (direction === "none") return;
-  for (const l of lines) {
-    if (!l.itemId) continue;
-    
-    // Damaged/broken sales returns ARE recorded at their real quantity so the ledger and the
-    // damaged/broken report stay visible, but stockMap() excludes them from SALEABLE stock
-    // (normal → back on the shelf, damaged → returnable to vendor, broken → written off as loss).
-    const isLoss = docType === "SRET" && (l.returnCondition === "damaged" || l.returnCondition === "broken");
-    const finalQtyIn = direction === "in" ? String(l.qty) : "0";
+  return executor.transaction(async (tx) => {
+    for (const l of lines) {
+      if (!l.itemId) continue;
 
-    await db.insert(stockLedger).values({
-      date: dateStr,
-      itemId: l.itemId,
-      warehouseId,
-      companyId,
-      branchId,
-      qtyIn: finalQtyIn,
-      qtyOut: direction === "out" ? String(l.qty) : "0",
-      rate: String(l.rate),
-      docType,
-      documentId: docId,
-      returnCondition: l.returnCondition ?? "normal",
-      narration,
-    });
-  }
+      // Damaged/broken sales returns ARE recorded at their real quantity so the ledger and the
+      // damaged/broken report stay visible, but stockMap() excludes them from SALEABLE stock
+      // (normal → back on the shelf, damaged → returnable to vendor, broken → written off as loss).
+      const finalQtyIn = direction === "in" ? String(l.qty) : "0";
+
+      await tx.insert(stockLedger).values({
+        date: dateStr,
+        itemId: l.itemId,
+        warehouseId,
+        companyId,
+        branchId,
+        qtyIn: finalQtyIn,
+        qtyOut: direction === "out" ? String(l.qty) : "0",
+        rate: String(l.rate),
+        docType,
+        documentId: docId,
+        returnCondition: l.returnCondition ?? "normal",
+        narration,
+      });
+    }
+  });
 }
 
 /** Auto-post double-entry voucher for sales/purchase docs (PK tax-aware). */
@@ -209,165 +228,179 @@ export async function postFinancialVoucher(opts: {
   grandTotal: number; paidAmount: number; paymentMode: string; salesTax: number;
   furtherTax?: number; aitAmount?: number;
   createdBy: number | null; companyId: number | null; branchId?: number | null; currencyId: number | null;
-}) {
-  const { docId, docType, docNo, date, partyId, grandTotal, createdBy, companyId, currencyId } = opts;
-  const branchId = opts.branchId ?? null;
-  const paid = num(opts.paidAmount);
-  const st = num(opts.salesTax);
-  const ft = num(opts.furtherTax);
-  const ait = num(opts.aitAmount);
-  const recvId = await accountIdByCode("1100");
-  const payId = await accountIdByCode("2001");
-  const salesId = await accountIdByCode("4000");
-  const purchId = await accountIdByCode("5000");
-  const cashId = await accountIdByCode("1001");
-  const bankId = await accountIdByCode("1002");
-  const taxId = await accountIdByCode("2100");
-  const ftId = (await accountIdByCode("2110")) ?? taxId;
-  const aitRecvId = await accountIdByCode("1310");
-  const aitPayId = await accountIdByCode("2200");
-  if (!recvId || !payId || !salesId || !purchId || !cashId || !bankId) return;
+}, executor: DbExecutor = db) {
+  return executor.transaction(async (tx) => {
+    const { docId, docType, docNo, date, partyId, grandTotal, createdBy, companyId, currencyId } = opts;
+    const branchId = opts.branchId ?? null;
+    const paid = num(opts.paidAmount);
+    const st = num(opts.salesTax);
+    const ft = num(opts.furtherTax);
+    const ait = num(opts.aitAmount);
+    const recvId = await accountIdByCode("1100", tx);
+    const payId = await accountIdByCode("2001", tx);
+    const salesId = await accountIdByCode("4000", tx);
+    const purchId = await accountIdByCode("5000", tx);
+    const cashId = await accountIdByCode("1001", tx);
+    const bankId = await accountIdByCode("1002", tx);
+    const taxId = await accountIdByCode("2100", tx);
+    const ftId = (await accountIdByCode("2110", tx)) ?? taxId;
+    const aitRecvId = await accountIdByCode("1310", tx);
+    const aitPayId = await accountIdByCode("2200", tx);
 
-  const isSale = docType === "SINV" || docType === "POS";
-  const isPurch = docType === "PINV";
-  const isSRet = docType === "SRET";
-  const isPRet = docType === "PRET";
-  const isAdj = docType === "ADJ";
-  if (!isSale && !isPurch && !isSRet && !isPRet && !isAdj) return;
+    const isSale = docType === "SINV" || docType === "POS";
+    const isPurch = docType === "PINV";
+    const isSRet = docType === "SRET";
+    const isPRet = docType === "PRET";
+    const isAdj = docType === "ADJ";
+    if (!isSale && !isPurch && !isSRet && !isPRet && !isAdj) {
+      throw new Error(`Unsupported financial document type: ${docType}`);
+    }
 
-  // Adjustment Invoice: stock quantity re-valued at cost → Dr Inventory / Cr Inventory Adjustment
-  if (isAdj) {
-    const invId = await accountIdByCode("1200");
-    const adjId = (await accountIdByCode("5600")) ?? invId;
-    if (!invId || !adjId || grandTotal <= 0) return;
-    const aNo = await nextVoucherNo("JV", date);
-    const av = await db.insert(vouchers).values({
-      voucherType: "JV", voucherNo: aNo, date,
-      narration: `Inventory adjustment ${docNo}`,
+    if (!recvId || !payId || !salesId || !purchId || !cashId || !bankId) {
+      const missing = [
+        !recvId ? "1100" : null,
+        !payId ? "2001" : null,
+        !salesId ? "4000" : null,
+        !purchId ? "5000" : null,
+        !cashId ? "1001" : null,
+        !bankId ? "1002" : null,
+      ].filter((code): code is string => code !== null);
+      throw new Error(`Missing required system account(s): ${missing.join(", ")}`);
+    }
+    if ((st > 0 || ft > 0) && !taxId) throw new Error("Missing required system account: 2100 (sales tax)");
+    if (ait > 0) {
+      if (isAdj) throw new Error("AIT posting is not supported for adjustment documents");
+      const requiredAitAccount = isSale || isSRet ? aitRecvId : aitPayId;
+      if (!requiredAitAccount) throw new Error("Missing required AIT system account (1310 or 2200)");
+    }
+
+    // Adjustment Invoice: stock quantity re-valued at cost → Dr Inventory / Cr Inventory Adjustment
+    if (isAdj) {
+      const invId = await accountIdByCode("1200", tx);
+      const adjId = (await accountIdByCode("5600", tx)) ?? invId;
+      if (!invId || !adjId) throw new Error("Missing required system account: 1200 or 5600");
+      if (grandTotal <= 0) return;
+      const aNo = await nextVoucherNo("JV", date, tx);
+      const av = await tx.insert(vouchers).values({
+        voucherType: "JV", voucherNo: aNo, date,
+        narration: `Inventory adjustment ${docNo}`,
+        partyId, documentId: docId, companyId, branchId, currencyId, createdBy,
+        totalDebit: String(grandTotal), totalCredit: String(grandTotal),
+      }).returning();
+      await tx.insert(voucherLines).values([
+        { voucherId: av[0].id, accountId: invId, debit: String(grandTotal), credit: "0", narration: `Stock adjusted in ${docNo}`, partyId },
+        { voucherId: av[0].id, accountId: adjId, debit: "0", credit: String(grandTotal), narration: `Inventory adjustment ${docNo}`, partyId },
+      ]);
+      return;
+    }
+
+    const vType = isSale ? (docType === "POS" ? "POS" : "SINV") : "PINV";
+    const vNo = await nextVoucherNo(vType, date, tx);
+    const netSales = round2(grandTotal - st - ft);
+
+    const vRows = await tx.insert(vouchers).values({
+      voucherType: vType, voucherNo: vNo, date,
+      narration: `Auto-post ${docType} ${docNo}`,
       partyId, documentId: docId, companyId, branchId, currencyId, createdBy,
       totalDebit: String(grandTotal), totalCredit: String(grandTotal),
     }).returning();
-    await db.insert(voucherLines).values([
-      { voucherId: av[0].id, accountId: invId, debit: String(grandTotal), credit: "0", narration: `Stock adjusted in ${docNo}`, partyId },
-      { voucherId: av[0].id, accountId: adjId, debit: "0", credit: String(grandTotal), narration: `Inventory adjustment ${docNo}`, partyId },
-    ]);
-    return;
-  }
+    const vId = vRows[0].id;
 
-  const vType = isSale ? (docType === "POS" ? "POS" : "SINV") : "PINV";
-  const vNo = await nextVoucherNo(vType, date);
-  const netSales = round2(grandTotal - st - ft);
-
-  const vRows = await db.insert(vouchers).values({
-    voucherType: vType, voucherNo: vNo, date,
-    narration: `Auto-post ${docType} ${docNo}`,
-    partyId, documentId: docId, companyId, branchId, currencyId, createdBy,
-    totalDebit: String(grandTotal), totalCredit: String(grandTotal),
-  }).returning();
-  const vId = vRows[0].id;
-
-  const L: Array<{ accountId: number; debit: number; credit: number; narration: string }> = [];
-  if (isSale) {
-    L.push({ accountId: recvId, debit: grandTotal, credit: 0, narration: `Receivable ${docNo}` });
-    L.push({ accountId: salesId, debit: 0, credit: netSales, narration: `Sales ${docNo}` });
-    if (st > 0 && taxId) L.push({ accountId: taxId, debit: 0, credit: st, narration: `Sales tax ${docNo}` });
-    if (ft > 0 && ftId) L.push({ accountId: ftId, debit: 0, credit: ft, narration: `Further tax u/s 3(1A) ${docNo}` });
-  } else if (isPurch) {
-    L.push({ accountId: purchId, debit: netSales, credit: 0, narration: `Purchase ${docNo}` });
-    if (st > 0 && taxId) L.push({ accountId: taxId, debit: st, credit: 0, narration: `Input tax ${docNo}` });
-    if (ft > 0 && ftId) L.push({ accountId: ftId, debit: ft, credit: 0, narration: `Further tax input ${docNo}` });
-    L.push({ accountId: payId, debit: 0, credit: grandTotal, narration: `Payable ${docNo}` });
-  } else if (isSRet) {
-    L.push({ accountId: salesId, debit: netSales, credit: 0, narration: `Sales return ${docNo}` });
-    if (st > 0 && taxId) L.push({ accountId: taxId, debit: st, credit: 0, narration: `Tax adj ${docNo}` });
-    if (ft > 0 && ftId) L.push({ accountId: ftId, debit: ft, credit: 0, narration: `Further tax adj ${docNo}` });
-    L.push({ accountId: recvId, debit: 0, credit: grandTotal, narration: `Receivable adj ${docNo}` });
-  } else {
-    L.push({ accountId: payId, debit: grandTotal, credit: 0, narration: `Payable adj ${docNo}` });
-    L.push({ accountId: purchId, debit: 0, credit: netSales, narration: `Purchase return ${docNo}` });
-    if (st > 0 && taxId) L.push({ accountId: taxId, debit: 0, credit: st, narration: `Tax adj ${docNo}` });
-    if (ft > 0 && ftId) L.push({ accountId: ftId, debit: 0, credit: ft, narration: `Further tax adj ${docNo}` });
-  }
-  for (const l of L) {
-    await db.insert(voucherLines).values({ voucherId: vId, accountId: l.accountId, debit: String(l.debit), credit: String(l.credit), narration: l.narration, partyId });
-  }
-
-  // AIT withholding legs (s.153): sales → customer withholds from us (Dr 1310 / Cr 1100);
-  // purchases → we withhold from vendor (Dr 2001 / Cr 2200). Returns reverse.
-  if (ait > 0) {
-    const wNo = await nextVoucherNo("JV", date);
-    const wv = await db.insert(vouchers).values({
-      voucherType: "JV", voucherNo: wNo, date,
-      narration: `AIT u/s 153 withholding on ${docNo}`,
-      partyId, documentId: docId, companyId, branchId, currencyId, createdBy,
-      totalDebit: String(ait), totalCredit: String(ait),
-    }).returning();
-    if (isSale && aitRecvId) {
-      await db.insert(voucherLines).values([
-        { voucherId: wv[0].id, accountId: aitRecvId, debit: String(ait), credit: "0", narration: "AIT deducted by customer", partyId },
-        { voucherId: wv[0].id, accountId: recvId, debit: "0", credit: String(ait), narration: "Receivable reduced (WHT)", partyId },
-      ]);
-    } else if (isPurch && aitPayId) {
-      await db.insert(voucherLines).values([
-        { voucherId: wv[0].id, accountId: payId, debit: String(ait), credit: "0", narration: "Payable reduced (WHT)", partyId },
-        { voucherId: wv[0].id, accountId: aitPayId, debit: "0", credit: String(ait), narration: "WHT payable to FBR", partyId },
-      ]);
-    } else if (isSRet && aitRecvId) {
-      await db.insert(voucherLines).values([
-        { voucherId: wv[0].id, accountId: recvId, debit: String(ait), credit: "0", narration: "WHT reversal", partyId },
-        { voucherId: wv[0].id, accountId: aitRecvId, debit: "0", credit: String(ait), narration: "AIT receivable reversal", partyId },
-      ]);
-    } else if (isPRet && aitPayId) {
-      await db.insert(voucherLines).values([
-        { voucherId: wv[0].id, accountId: aitPayId, debit: String(ait), credit: "0", narration: "WHT payable reversal", partyId },
-        { voucherId: wv[0].id, accountId: payId, debit: "0", credit: String(ait), narration: "Payable reversal (WHT)", partyId },
-      ]);
-    }
-  }
-
-  // Immediate payment leg (POS or advance paid on invoice)
-  if (paid > 0 && (isSale || isPurch)) {
-    const cashBank = opts.paymentMode === "bank" || opts.paymentMode === "card" || opts.paymentMode === "online" ? bankId : cashId;
-    const pvType = isSale ? (opts.paymentMode === "bank" || opts.paymentMode === "card" || opts.paymentMode === "online" ? "BRV" : "CRV") : (opts.paymentMode === "bank" || opts.paymentMode === "card" || opts.paymentMode === "online" ? "BPV" : "CPV");
-    const pvNo = await nextVoucherNo(pvType, date);
-    const pv = await db.insert(vouchers).values({
-      voucherType: pvType, voucherNo: pvNo, date,
-      narration: `Payment ${opts.paymentMode} against ${docNo}`,
-      partyId, documentId: docId, companyId, branchId, currencyId, createdBy,
-      totalDebit: String(paid), totalCredit: String(paid),
-    }).returning();
+    const L: Array<{ accountId: number; debit: number; credit: number; narration: string }> = [];
     if (isSale) {
-      await db.insert(voucherLines).values([
-        { voucherId: pv[0].id, accountId: cashBank, debit: String(paid), credit: "0", narration: "Cash/Bank received", partyId },
-        { voucherId: pv[0].id, accountId: recvId, debit: "0", credit: String(paid), narration: "Receivable settled", partyId },
-      ]);
+      L.push({ accountId: recvId, debit: grandTotal, credit: 0, narration: `Receivable ${docNo}` });
+      L.push({ accountId: salesId, debit: 0, credit: netSales, narration: `Sales ${docNo}` });
+      if (st > 0 && taxId) L.push({ accountId: taxId, debit: 0, credit: st, narration: `Sales tax ${docNo}` });
+      if (ft > 0 && ftId) L.push({ accountId: ftId, debit: 0, credit: ft, narration: `Further tax u/s 3(1A) ${docNo}` });
+    } else if (isPurch) {
+      L.push({ accountId: purchId, debit: netSales, credit: 0, narration: `Purchase ${docNo}` });
+      if (st > 0 && taxId) L.push({ accountId: taxId, debit: st, credit: 0, narration: `Input tax ${docNo}` });
+      if (ft > 0 && ftId) L.push({ accountId: ftId, debit: ft, credit: 0, narration: `Further tax input ${docNo}` });
+      L.push({ accountId: payId, debit: 0, credit: grandTotal, narration: `Payable ${docNo}` });
+    } else if (isSRet) {
+      L.push({ accountId: salesId, debit: netSales, credit: 0, narration: `Sales return ${docNo}` });
+      if (st > 0 && taxId) L.push({ accountId: taxId, debit: st, credit: 0, narration: `Tax adj ${docNo}` });
+      if (ft > 0 && ftId) L.push({ accountId: ftId, debit: ft, credit: 0, narration: `Further tax adj ${docNo}` });
+      L.push({ accountId: recvId, debit: 0, credit: grandTotal, narration: `Receivable adj ${docNo}` });
     } else {
-      await db.insert(voucherLines).values([
-        { voucherId: pv[0].id, accountId: payId, debit: String(paid), credit: "0", narration: "Payable settled", partyId },
-        { voucherId: pv[0].id, accountId: cashBank, debit: "0", credit: String(paid), narration: "Cash/Bank paid", partyId },
-      ]);
+      L.push({ accountId: payId, debit: grandTotal, credit: 0, narration: `Payable adj ${docNo}` });
+      L.push({ accountId: purchId, debit: 0, credit: netSales, narration: `Purchase return ${docNo}` });
+      if (st > 0 && taxId) L.push({ accountId: taxId, debit: 0, credit: st, narration: `Tax adj ${docNo}` });
+      if (ft > 0 && ftId) L.push({ accountId: ftId, debit: 0, credit: ft, narration: `Further tax adj ${docNo}` });
     }
-  }
+    for (const l of L) {
+      await tx.insert(voucherLines).values({ voucherId: vId, accountId: l.accountId, debit: String(l.debit), credit: String(l.credit), narration: l.narration, partyId });
+    }
+
+    // AIT withholding legs (s.153): sales → customer withholds from us (Dr 1310 / Cr 1100);
+    // purchases → we withhold from vendor (Dr 2001 / Cr 2200). Returns reverse.
+    if (ait > 0) {
+      const wNo = await nextVoucherNo("JV", date, tx);
+      const wv = await tx.insert(vouchers).values({
+        voucherType: "JV", voucherNo: wNo, date,
+        narration: `AIT u/s 153 withholding on ${docNo}`,
+        partyId, documentId: docId, companyId, branchId, currencyId, createdBy,
+        totalDebit: String(ait), totalCredit: String(ait),
+      }).returning();
+      if (isSale && aitRecvId) {
+        await tx.insert(voucherLines).values([
+          { voucherId: wv[0].id, accountId: aitRecvId, debit: String(ait), credit: "0", narration: "AIT deducted by customer", partyId },
+          { voucherId: wv[0].id, accountId: recvId, debit: "0", credit: String(ait), narration: "Receivable reduced (WHT)", partyId },
+        ]);
+      } else if (isPurch && aitPayId) {
+        await tx.insert(voucherLines).values([
+          { voucherId: wv[0].id, accountId: payId, debit: String(ait), credit: "0", narration: "Payable reduced (WHT)", partyId },
+          { voucherId: wv[0].id, accountId: aitPayId, debit: "0", credit: String(ait), narration: "WHT payable to FBR", partyId },
+        ]);
+      } else if (isSRet && aitRecvId) {
+        await tx.insert(voucherLines).values([
+          { voucherId: wv[0].id, accountId: recvId, debit: String(ait), credit: "0", narration: "WHT reversal", partyId },
+          { voucherId: wv[0].id, accountId: aitRecvId, debit: "0", credit: String(ait), narration: "AIT receivable reversal", partyId },
+        ]);
+      } else if (isPRet && aitPayId) {
+        await tx.insert(voucherLines).values([
+          { voucherId: wv[0].id, accountId: aitPayId, debit: String(ait), credit: "0", narration: "WHT payable reversal", partyId },
+          { voucherId: wv[0].id, accountId: payId, debit: "0", credit: String(ait), narration: "Payable reversal (WHT)", partyId },
+        ]);
+      }
+    }
+
+    // Immediate payment leg (POS or advance paid on invoice)
+    if (paid > 0 && (isSale || isPurch)) {
+      const cashBank = opts.paymentMode === "bank" || opts.paymentMode === "card" || opts.paymentMode === "online" ? bankId : cashId;
+      const pvType = isSale ? (opts.paymentMode === "bank" || opts.paymentMode === "card" || opts.paymentMode === "online" ? "BRV" : "CRV") : (opts.paymentMode === "bank" || opts.paymentMode === "card" || opts.paymentMode === "online" ? "BPV" : "CPV");
+      const pvNo = await nextVoucherNo(pvType, date, tx);
+      const pv = await tx.insert(vouchers).values({
+        voucherType: pvType, voucherNo: pvNo, date,
+        narration: `Payment ${opts.paymentMode} against ${docNo}`,
+        partyId, documentId: docId, companyId, branchId, currencyId, createdBy,
+        totalDebit: String(paid), totalCredit: String(paid),
+      }).returning();
+      if (isSale) {
+        await tx.insert(voucherLines).values([
+          { voucherId: pv[0].id, accountId: cashBank, debit: String(paid), credit: "0", narration: "Cash/Bank received", partyId },
+          { voucherId: pv[0].id, accountId: recvId, debit: "0", credit: String(paid), narration: "Receivable settled", partyId },
+        ]);
+      } else {
+        await tx.insert(voucherLines).values([
+          { voucherId: pv[0].id, accountId: payId, debit: String(paid), credit: "0", narration: "Payable settled", partyId },
+          { voucherId: pv[0].id, accountId: cashBank, debit: "0", credit: String(paid), narration: "Cash/Bank paid", partyId },
+        ]);
+      }
+    }
+  });
 }
 
-export async function deleteDocumentCascade(docId: number) {
-  await db.delete(fbrLogs).where(eq(fbrLogs.documentId, docId));
-  await db.delete(stockLedger).where(eq(stockLedger.documentId, docId));
-  const linked = await db.select().from(vouchers).where(eq(vouchers.documentId, docId));
-  for (const v of linked) {
-    await db.delete(voucherLines).where(eq(voucherLines.voucherId, v.id));
-    await db.delete(vouchers).where(eq(vouchers.id, v.id));
-  }
-  await db.delete(documentLines).where(eq(documentLines.documentId, docId));
-  await db.delete(documents).where(eq(documents.id, docId));
-}
-
-export async function stockOf(itemId: number): Promise<number> {
-  const it = await db.select().from(items).where(eq(items.id, itemId)).limit(1);
-  const opening = num(it[0]?.openingStock);
-  const rows = await db
-    .select({ in: sql<string>`coalesce(sum(${stockLedger.qtyIn}),0)`, out: sql<string>`coalesce(sum(${stockLedger.qtyOut}),0)` })
-    .from(stockLedger)
-    .where(eq(stockLedger.itemId, itemId));
-  return opening + num(rows[0]?.in) - num(rows[0]?.out);
+export async function deleteDocumentCascade(docId: number, executor: DbExecutor = db) {
+  return executor.transaction(async (tx) => {
+    await tx.delete(fbrLogs).where(eq(fbrLogs.documentId, docId));
+    await tx.delete(stockLedger).where(eq(stockLedger.documentId, docId));
+    const linked = await tx.select().from(vouchers).where(eq(vouchers.documentId, docId));
+    for (const v of linked) {
+      await tx.delete(voucherLines).where(eq(voucherLines.voucherId, v.id));
+      await tx.delete(vouchers).where(eq(vouchers.id, v.id));
+    }
+    await tx.delete(documentLines).where(eq(documentLines.documentId, docId));
+    await tx.delete(documents).where(eq(documents.id, docId));
+  });
 }

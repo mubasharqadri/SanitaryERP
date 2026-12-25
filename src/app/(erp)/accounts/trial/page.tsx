@@ -106,7 +106,7 @@ export function PeriodBar({ from, to, setFrom, setTo, showPrev, setShowPrev, onA
 export default function TrialPage() {
   const { from, to, setFrom, setTo } = usePeriod();
   const [showPrev, setShowPrev] = useState(true);
-  const { data, loading, reload } = useApi<{ accounts: Acc[] }>(`/api/accounts?from=${from}&to=${to}`, [from, to]);
+  const { data, loading, reload } = useApi<{ accounts: Acc[] }>(`/api/accounts?from=${from}&to=${to}`);
   const [ledgerAcc, setLedgerAcc] = useState<number | null>(null);
 
   const rows = (data?.accounts ?? []).filter((a) => a.periodDr || a.periodCr || Number(a.openingDebit) || Number(a.openingCredit) || (showPrev && (Number(a.prevYearDebit) || Number(a.prevYearCredit))));

@@ -9,7 +9,7 @@ export default function OnlineOrdersPage() {
   const d = new Date();
   const [from, setFrom] = useState(`${d.getFullYear()}-01-01`);
   const [to, setTo] = useState(d.toISOString().slice(0, 10));
-  const { data, loading, reload } = useApi<{ rows: Row[]; totals: Tot }>(`/api/reports?type=online-orders&from=${from}&to=${to}`, [from, to]);
+  const { data, loading, reload } = useApi<{ rows: Row[]; totals: Tot }>(`/api/reports?type=online-orders&from=${from}&to=${to}`);
   const t = data?.totals;
 
   function excel() {

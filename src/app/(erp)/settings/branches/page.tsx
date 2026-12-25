@@ -6,19 +6,21 @@ type Company = { id: number; name: string; isDefault: boolean };
 type Branch = { id: number; companyId: number; companyName: string; code: string; name: string; address: string | null; phone: string | null; isHeadOffice: boolean; active: boolean; createdAt: string; updatedAt: string };
 type FormState = { companyId: string; code: string; name: string; address: string; phone: string; isHeadOffice: boolean; active: boolean };
 const EMPTY: FormState = { companyId: "", code: "", name: "", address: "", phone: "", isHeadOffice: false, active: true };
+const EMPTY_COMPANIES: Company[] = [];
+const EMPTY_BRANCHES: Branch[] = [];
 
 export default function BranchesPage() {
   const { data: companiesData } = useApi<{ rows: Company[] }>("/api/admin?entity=companies");
-  const companies = companiesData?.rows ?? [];
+  const companies = companiesData?.rows ?? EMPTY_COMPANIES;
   const [companyFilter, setCompanyFilter] = useState("");
   const url = companyFilter ? `/api/admin?entity=branches&companyId=${companyFilter}` : "/api/admin?entity=branches";
-  const { data, loading, reload } = useApi<{ rows: Branch[] }>(url, [url]);
+  const { data, loading, reload } = useApi<{ rows: Branch[] }>(url);
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState<Branch | null>(null);
   const [viewing, setViewing] = useState<Branch | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY);
   const { setMsg, toast } = useToast();
-  const rows = data?.rows ?? [];
+  const rows = data?.rows ?? EMPTY_BRANCHES;
   const selectedCompanyName = useMemo(() => companies.find((c) => String(c.id) === companyFilter)?.name, [companies, companyFilter]);
 
   function newBranch() {

@@ -1,34 +1,54 @@
-import { NextResponse } from "next/server";
 import { readFile } from "fs/promises";
-import { join, basename } from "path";
+import { basename, join } from "path";
+import { NextResponse } from "next/server";
+import { getSessionUser } from "@/lib/auth";
+import { legacyUploadDirectory, UPLOAD_MIME_BY_EXTENSION, uploadDirectory } from "@/lib/uploads";
 
 export const dynamic = "force-dynamic";
 
-const TYPES: Record<string, string> = {
-  pdf: "application/pdf", jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png",
-  gif: "image/gif", webp: "image/webp", csv: "text/csv", xls: "application/vnd.ms-excel",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  txt: "text/plain", zip: "application/zip",
-};
-
-/* Files must be streamed from an API route: Next.js snapshots public/ at build time,
-   so anything written to public/ after `next build` is NOT served. */
 export async function GET(_req: Request, ctx: { params: Promise<{ file: string }> }) {
+  const user = await getSessionUser();
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
   const { file } = await ctx.params;
-  const safe = basename(decodeURIComponent(file));
-  if (!safe || safe.startsWith(".")) return NextResponse.json({ error: "Not found" }, { status: 404 });
+  let safe: string;
   try {
-    const buf = await readFile(join(process.cwd(), "public", "uploads", safe));
-    const ext = safe.split(".").pop()?.toLowerCase() ?? "";
-    return new NextResponse(new Uint8Array(buf), {
-      headers: {
-        "Content-Type": TYPES[ext] ?? "application/octet-stream",
-        "Content-Disposition": `inline; filename="${safe}"`,
-        "Cache-Control": "public, max-age=31536000, immutable",
-      },
-    });
+    safe = decodeURIComponent(file);
   } catch {
-    return NextResponse.json({ error: "File not found" }, { status: 404 });
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
+
+  // Never allow a decoded path to escape the upload directory or inject headers.
+  if (
+    !safe || safe !== basename(safe) || safe.startsWith(".") || safe.includes("\\") ||
+    /[\x00-\x1f\x7f]/.test(safe)
+  ) {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
+
+  const extension = safe.split(".").pop()?.toLowerCase() ?? "";
+  const contentType = UPLOAD_MIME_BY_EXTENSION[extension] ?? "application/octet-stream";
+  const isImage = contentType.startsWith("image/");
+  const downloadName = safe.replace(/["\\]/g, "_");
+
+  // Read new files from outside public/, with a fallback for existing installations.
+  for (const directory of [uploadDirectory(), legacyUploadDirectory()]) {
+    try {
+      const buf = await readFile(join(/*turbopackIgnore: true*/ directory, safe));
+      return new NextResponse(new Uint8Array(buf), {
+        headers: {
+          "Content-Type": contentType,
+          "Content-Disposition": `${isImage ? "inline" : "attachment"}; filename="${downloadName}"`,
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "sandbox; default-src 'none'",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    } catch {
+      // Try the legacy directory; missing files are handled uniformly below.
+    }
+  }
+
+  return NextResponse.json({ error: "File not found" }, { status: 404 });
 }

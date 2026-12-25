@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api, useApi, PageHead, Btn, Field, inputCls, Card, useToast } from "@/components/erp";
 
 type S = {
@@ -12,23 +12,29 @@ type S = {
 
 export default function TaxSettingsPage() {
   const { data, loading, reload } = useApi<{ settings: S }>("/api/tax");
-  const [form, setForm] = useState<Record<string, string | boolean>>({});
+  const [draft, setDraft] = useState<{ sourceData: unknown; values: Record<string, string | boolean> } | null>(null);
   const [busy, setBusy] = useState(false);
   const { msg, setMsg, toast } = useToast();
 
-  useEffect(() => {
-    if (data?.settings) {
-      const s = data.settings;
-      setForm({
-        salesTaxRate: s.salesTaxRate, enableSalesTax: s.enableSalesTax,
-        furtherTaxRate: s.furtherTaxRate, enableFurtherTax: s.enableFurtherTax,
-        aitGoodsFiler: s.aitGoodsFiler, aitGoodsLate: s.aitGoodsLate, aitGoodsNon: s.aitGoodsNon,
-        aitServicesFiler: s.aitServicesFiler, aitServicesLate: s.aitServicesLate, aitServicesNon: s.aitServicesNon,
-        aitContractFiler: s.aitContractFiler, aitContractLate: s.aitContractLate, aitContractNon: s.aitContractNon,
-        defaultAitSection: s.defaultAitSection, enableAit: s.enableAit, strictValidation: s.strictValidation,
-      });
-    }
-  }, [data]);
+  const initialForm: Record<string, string | boolean> | null = data?.settings ? {
+    salesTaxRate: data.settings.salesTaxRate,
+    enableSalesTax: data.settings.enableSalesTax,
+    furtherTaxRate: data.settings.furtherTaxRate,
+    enableFurtherTax: data.settings.enableFurtherTax,
+    aitGoodsFiler: data.settings.aitGoodsFiler,
+    aitGoodsLate: data.settings.aitGoodsLate,
+    aitGoodsNon: data.settings.aitGoodsNon,
+    aitServicesFiler: data.settings.aitServicesFiler,
+    aitServicesLate: data.settings.aitServicesLate,
+    aitServicesNon: data.settings.aitServicesNon,
+    aitContractFiler: data.settings.aitContractFiler,
+    aitContractLate: data.settings.aitContractLate,
+    aitContractNon: data.settings.aitContractNon,
+    defaultAitSection: data.settings.defaultAitSection,
+    enableAit: data.settings.enableAit,
+    strictValidation: data.settings.strictValidation,
+  } : null;
+  const form = draft?.sourceData === data ? draft.values : initialForm ?? {};
 
   async function save() {
     setBusy(true);
@@ -39,8 +45,10 @@ export default function TaxSettingsPage() {
     finally { setBusy(false); }
   }
 
-  if (loading || !Object.keys(form).length) return <div className="p-8 text-center text-slate-500">Loading tax settings…</div>;
-  const set = (k: string, v: string | boolean) => setForm((f) => ({ ...f, [k]: v }));
+  if (loading || !data?.settings || !Object.keys(form).length) return <div className="p-8 text-center text-slate-500">Loading tax settings…</div>;
+  const set = (k: string, v: string | boolean) => {
+    setDraft({ sourceData: data, values: { ...form, [k]: v } });
+  };
   const num = (k: string) => <input type="number" step="0.01" min={0} max={100} className={inputCls} value={String(form[k])} onChange={(e) => set(k, e.target.value)} />;
 
   const aitRow = (label: string, sub: string, prefix: "aitGoods" | "aitServices" | "aitContract") => (
