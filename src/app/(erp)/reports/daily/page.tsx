@@ -11,9 +11,9 @@ type Drill = {
 };
 
 export default function DailyPage() {
-  const [from, setFrom] = useState(new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10));
-  const [to, setTo] = useState(new Date().toISOString().slice(0, 10));
-  const { data, loading } = useApi<{ rows: Day[] }>(`/api/reports?type=daily&from=${from}&to=${to}`, [from, to]);
+  const [from, setFrom] = useState(() => new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10));
+  const [to, setTo] = useState(() => new Date().toISOString().slice(0, 10));
+  const { data, loading } = useApi<{ rows: Day[] }>(`/api/reports?type=daily&from=${from}&to=${to}`);
   const [drill, setDrill] = useState<Drill | null>(null);
 
   const rows = data?.rows ?? [];

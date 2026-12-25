@@ -8,7 +8,7 @@ type DocLine = { itemId?: number | null; description?: string; qty: number; unit
 export default function PurchasesReportPage() {
   const [from, setFrom] = useState("2000-01-01");
   const [to, setTo] = useState(new Date().toISOString().slice(0, 10));
-  const { data, loading, reload } = useApi<{ rows: Row[] }>(`/api/reports?type=purchases&from=${from}&to=${to}`, [from, to]);
+  const { data, loading, reload } = useApi<{ rows: Row[] }>(`/api/reports?type=purchases&from=${from}&to=${to}`);
   const [viewInvoice, setViewInvoice] = useState<{ document: Row; lines: DocLine[] } | null>(null);
 
   const rows = data?.rows ?? [];

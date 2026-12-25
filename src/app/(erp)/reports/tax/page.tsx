@@ -16,7 +16,7 @@ const SEC_LABEL: Record<string, string> = { goods: "153(1)(a) Goods", services: 
 export default function TaxReportPage() {
   const d = new Date();
   const [month, setMonth] = useState(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`);
-  const { data, loading } = useApi<{ settings: unknown; summary: Summary }>(`/api/tax?month=${month}`, [month]);
+  const { data, loading } = useApi<{ settings: unknown; summary: Summary }>(`/api/tax?month=${month}`);
   const s = data?.summary;
 
   function downloadExcel() {

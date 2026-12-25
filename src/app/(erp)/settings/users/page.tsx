@@ -1,12 +1,15 @@
 "use client";
 import { useMemo, useState } from "react";
 import { api, useApi, PageHead, Btn, Field, inputCls, Table, Badge, Modal, useToast, PicUploader } from "@/components/erp";
+import { UploadedImage } from "@/components/UploadedImage";
 
 type U = { id: number; username: string; fullName: string; role: string; picture: string | null; companyId: number | null; branchId: number | null; active: boolean; createdAt: string };
 type Co = { id: number; name: string; isDefault: boolean };
 type Br = { id: number; companyId: number; code: string; name: string; isHeadOffice: boolean; active: boolean };
 type UserForm = { username: string; fullName: string; role: string; password: string; picture: string; companyId: string; branchId: string; active: boolean };
 const EMPTY: UserForm = { username: "", fullName: "", role: "user", password: "", picture: "", companyId: "", branchId: "", active: true };
+const EMPTY_COMPANIES: Co[] = [];
+const EMPTY_BRANCHES: Br[] = [];
 
 export default function UsersPage() {
   const { data, loading, reload } = useApi<{ rows: U[] }>("/api/admin?entity=users");
@@ -16,8 +19,8 @@ export default function UsersPage() {
   const [edit, setEdit] = useState<U | null>(null);
   const [form, setForm] = useState<UserForm>(EMPTY);
   const { msg, setMsg, toast } = useToast();
-  const companies = companyData?.rows ?? [];
-  const branches = branchData?.rows ?? [];
+  const companies = companyData?.rows ?? EMPTY_COMPANIES;
+  const branches = branchData?.rows ?? EMPTY_BRANCHES;
   const visibleBranches = useMemo(() => branches.filter((b) => String(b.companyId) === form.companyId && b.active), [branches, form.companyId]);
   const coName = (id: number | null) => companies.find((c) => c.id === id)?.name ?? "—";
   const brName = (id: number | null) => branches.find((b) => b.id === id)?.name ?? (id ? `#${id}` : "All branches");
@@ -57,7 +60,7 @@ export default function UsersPage() {
         <Table head={["Photo", "Username", "Full Name", "Role", "Company", "Branch Scope", "Status", "Created", ""]}>
           {(data?.rows ?? []).map((u) => (
             <tr key={u.id}>
-              <td className="px-3 py-2"><div className="grid h-9 w-9 place-items-center overflow-hidden rounded-full border bg-slate-100 text-sm">{u.picture ? <img src={u.picture} alt="" className="h-full w-full object-cover" /> : "👤"}</div></td>
+              <td className="px-3 py-2"><div className="grid h-9 w-9 place-items-center overflow-hidden rounded-full border bg-slate-100 text-sm">{u.picture ? <UploadedImage src={u.picture} alt="" width={36} height={36} className="h-full w-full object-cover" /> : "👤"}</div></td>
               <td className="px-3 py-2 font-mono font-bold">{u.username}</td>
               <td className="px-3 py-2">{u.fullName}</td>
               <td className="px-3 py-2"><Badge tone={u.role === "admin" ? "blue" : "slate"}>{u.role}</Badge></td>

@@ -1,10 +1,34 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { LogoutButton } from "@/components/erp";
 
 type NavLink = { href: string; icon: string; label: string };
+
+const SIDEBAR_STORAGE_KEY = "erp_sidebar_collapsed";
+const SIDEBAR_PREFERENCE_EVENT = "erp:sidebar-preference";
+
+function subscribeToSidebarPreference(onChange: () => void) {
+  window.addEventListener("storage", onChange);
+  window.addEventListener(SIDEBAR_PREFERENCE_EVENT, onChange);
+  return () => {
+    window.removeEventListener("storage", onChange);
+    window.removeEventListener(SIDEBAR_PREFERENCE_EVENT, onChange);
+  };
+}
+
+function getSidebarPreference() {
+  try {
+    return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function getServerSidebarPreference() {
+  return false;
+}
 
 const NAV: Array<{ section: string; links: NavLink[] }> = [
   { section: "Main", links: [{ href: "/dashboard", icon: "📊", label: "Dashboard" }, { href: "/pos", icon: "🛒", label: "POS Counter" }] },
@@ -70,37 +94,42 @@ export default function ErpLayout({ children }: { children: React.ReactNode }) {
   const path = usePathname();
   const [user, setUser] = useState<{ fullName: string; role: string; companyName?: string | null; branchName?: string | null; allBranches?: boolean } | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
+  const collapsed = useSyncExternalStore(subscribeToSidebarPreference, getSidebarPreference, getServerSidebarPreference);
   const [canUp, setCanUp] = useState(false);
   const [canDown, setCanDown] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    fetch("/api/auth").then((r) => r.json()).then((d) => setUser(d.user ?? null)).catch(() => {});
-    try {
-      if (localStorage.getItem("erp_sidebar_collapsed") === "1") setCollapsed(true);
-    } catch { /* ignore */ }
+    let active = true;
+    fetch("/api/auth").then((r) => r.json()).then((d) => {
+      if (active) setUser(d.user ?? null);
+    }).catch(() => {});
+    return () => { active = false; };
   }, []);
 
   function toggleCollapsed() {
-    setCollapsed((c) => {
-      try { localStorage.setItem("erp_sidebar_collapsed", c ? "0" : "1"); } catch { /* ignore */ }
-      return !c;
-    });
+    const next = !collapsed;
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, next ? "1" : "0");
+      window.dispatchEvent(new Event(SIDEBAR_PREFERENCE_EVENT));
+    } catch { /* storage can be unavailable in private browsing */ }
   }
 
-  function updateArrows() {
+  const updateArrows = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     setCanUp(el.scrollTop > 8);
     setCanDown(el.scrollTop + el.clientHeight < el.scrollHeight - 8);
-  }
+  }, []);
 
   useEffect(() => {
-    updateArrows();
+    const frame = requestAnimationFrame(updateArrows);
     window.addEventListener("resize", updateArrows);
-    return () => window.removeEventListener("resize", updateArrows);
-  }, [collapsed]);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", updateArrows);
+    };
+  }, [collapsed, updateArrows]);
 
   function nudge(dir: -1 | 1) {
     scrollRef.current?.scrollBy({ top: dir * 220, behavior: "smooth" });

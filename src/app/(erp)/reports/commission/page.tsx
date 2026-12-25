@@ -8,12 +8,11 @@ type LedgerLine = { id: number; docNo: string; docType: string; date: string; cl
 export default function CommissionPage() {
   const [from, setFrom] = useState("2000-01-01");
   const [to, setTo] = useState(new Date().toISOString().slice(0, 10));
-  const { data, loading, reload } = useApi<{ rows: SalesmanRow[] }>(`/api/reports?type=commission&from=${from}&to=${to}`, [from, to]);
+  const { data, loading, reload } = useApi<{ rows: SalesmanRow[] }>(`/api/reports?type=commission&from=${from}&to=${to}`);
 
   const [ledgerSId, setLedgerSId] = useState<string>("");
   const { data: ledgerData, loading: ledgerLoading } = useApi<{ salesman: { name: string; area: string | null; commissionRate: string }; lines: LedgerLine[] }>(
     ledgerSId ? `/api/reports?type=commission-ledger&salesmanId=${ledgerSId}&from=${from}&to=${to}` : null,
-    [ledgerSId, from, to]
   );
 
   const selectedSalesman = useMemo(() => {

@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
 import { api, useApi, PageHead, Btn, Field, inputCls, Table, Badge, Modal, useToast, PicUploader } from "@/components/erp";
+import { UploadedImage } from "@/components/UploadedImage";
 
 type Lh = { id: number; name: string; headerText: string | null; footerText: string | null; headerImage: string | null; footerImage: string | null; isDefault: boolean };
 
@@ -28,8 +29,8 @@ export default function LetterheadsPage() {
           {(data?.rows ?? []).map((l) => (
             <tr key={l.id}><td className="px-3 py-2 font-medium">{l.name}</td>
             <td className="px-3 py-2"><div className="flex gap-1">
-              {l.headerImage && <img src={l.headerImage} alt="" className="h-8 rounded border object-contain" />}
-              {l.footerImage && <img src={l.footerImage} alt="" className="h-8 rounded border object-contain" />}
+              {l.headerImage && <UploadedImage src={l.headerImage} alt="" width={160} height={32} className="h-8 w-auto rounded border object-contain" />}
+              {l.footerImage && <UploadedImage src={l.footerImage} alt="" width={160} height={32} className="h-8 w-auto rounded border object-contain" />}
               {!l.headerImage && !l.footerImage && <span className="text-xs text-slate-400">text only</span>}
             </div></td>
             <td className="px-3 py-2 text-xs whitespace-pre-line">{l.headerText ?? "—"}</td>

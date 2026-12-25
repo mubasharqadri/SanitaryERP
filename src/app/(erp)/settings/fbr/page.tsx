@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api, useApi, PageHead, Btn, Field, inputCls, Card, Table, Badge, Modal, money, FbrStatusBadge, useToast } from "@/components/erp";
 
 type Settings = {
@@ -16,7 +16,7 @@ export default function FbrPage() {
     queue: QueueRow[]; logs: LogRow[];
     sellerChecks: { ntnValid: boolean; strnValid: boolean; hasName: boolean }; ready: boolean;
   }>("/api/fbr");
-  const [form, setForm] = useState<Record<string, string | boolean>>({});
+  const [draft, setDraft] = useState<{ sourceData: unknown; values: Record<string, string | boolean> } | null>(null);
   const [filter, setFilter] = useState("");
   const [busy, setBusy] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -25,13 +25,23 @@ export default function FbrPage() {
   const [detailDoc, setDetailDoc] = useState<QueueRow | null>(null);
   const { msg, setMsg, toast } = useToast();
 
-  useEffect(() => {
-    if (data?.settings) {
-      const s = data.settings;
-      setForm({ businessName: s.businessName ?? "", ntn: s.ntn ?? "", strn: s.strn ?? "", province: s.province ?? "Punjab", address: s.address ?? "", environment: s.environment ?? "sandbox", posId: s.posId ?? "POS-01", usinPrefix: s.usinPrefix ?? "USIN", autoSync: !!s.autoSync, isActive: s.isActive ?? true, apiToken: "" });
-    }
-  }, [data]);
-  const set = (k: string, v: string | boolean) => setForm((f) => ({ ...f, [k]: v }));
+  const initialForm: Record<string, string | boolean> | null = data?.settings ? {
+    businessName: data.settings.businessName ?? "",
+    ntn: data.settings.ntn ?? "",
+    strn: data.settings.strn ?? "",
+    province: data.settings.province ?? "Punjab",
+    address: data.settings.address ?? "",
+    environment: data.settings.environment ?? "sandbox",
+    posId: data.settings.posId ?? "POS-01",
+    usinPrefix: data.settings.usinPrefix ?? "USIN",
+    autoSync: !!data.settings.autoSync,
+    isActive: data.settings.isActive ?? true,
+    apiToken: "",
+  } : null;
+  const form = draft?.sourceData === data ? draft.values : initialForm ?? {};
+  const set = (k: string, v: string | boolean) => {
+    setDraft({ sourceData: data, values: { ...form, [k]: v } });
+  };
 
   async function save() {
     setBusy(true);

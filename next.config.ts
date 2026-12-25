@@ -2,9 +2,12 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   async rewrites() {
-    // Uploads are written after build, so /uploads/* is served by the API route
-    // rather than the static public/ handler (which only knows files present at build time).
-    return [{ source: "/uploads/:path*", destination: "/api/uploads/:path*" }];
+    // Run before static files so even legacy public/uploads files require authentication.
+    return {
+      beforeFiles: [
+        { source: "/uploads/:path*", destination: "/api/uploads/:path*" },
+      ],
+    };
   },
 };
 

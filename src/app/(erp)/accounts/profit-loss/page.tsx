@@ -8,7 +8,7 @@ type Acc = { id: number; code: string; name: string; type: string; periodDr: num
 export default function PLPage() {
   const { from, to, setFrom, setTo } = usePeriod();
   const [showPrev, setShowPrev] = useState(true);
-  const { data, loading, reload } = useApi<{ accounts: Acc[] }>(`/api/accounts?from=${from}&to=${to}`, [from, to]);
+  const { data, loading, reload } = useApi<{ accounts: Acc[] }>(`/api/accounts?from=${from}&to=${to}`);
   const [ledgerAcc, setLedgerAcc] = useState<number | null>(null);
 
   const acc = data?.accounts ?? [];

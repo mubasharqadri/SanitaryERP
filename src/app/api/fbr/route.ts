@@ -12,32 +12,39 @@ import { audit } from "@/lib/posting";
 export async function syncDocument(docId: number, user: { id: number; username: string }) {
   const built = await buildFbrPayload(docId);
   if ("error" in built) {
-    await db.insert(fbrLogs).values({ documentId: docId, status: "failed", error: built.error });
-    await db.update(documents).set({ fbrStatus: "failed" }).where(eq(documents.id, docId));
+    await db.transaction(async (tx) => {
+      await tx.insert(fbrLogs).values({ documentId: docId, status: "failed", error: built.error });
+      await tx.update(documents).set({ fbrStatus: "failed" }).where(eq(documents.id, docId));
+      await audit(user.id, user.username, "fbr-failed", "documents", String(docId), { errors: [built.error] }, tx);
+    });
     return { ok: false as const, errors: [built.error], warnings: [] as string[] };
   }
   const { payload, settings } = built;
   const res = await submitToFbr(payload, settings);
   if (!res.ok) {
-    await db.insert(fbrLogs).values({
-      documentId: docId, usin: payload.usin, status: "failed",
-      requestPayload: payload as never, responsePayload: { errors: res.errors, warnings: res.warnings } as never,
-      error: res.errors.join(" | "),
+    await db.transaction(async (tx) => {
+      await tx.insert(fbrLogs).values({
+        documentId: docId, usin: payload.usin, status: "failed",
+        requestPayload: payload as never, responsePayload: { errors: res.errors, warnings: res.warnings } as never,
+        error: res.errors.join(" | "),
+      });
+      await tx.update(documents).set({ fbrStatus: "failed", fbrUsin: payload.usin }).where(eq(documents.id, docId));
+      await audit(user.id, user.username, "fbr-failed", "documents", String(docId), { errors: res.errors }, tx);
     });
-    await db.update(documents).set({ fbrStatus: "failed", fbrUsin: payload.usin }).where(eq(documents.id, docId));
-    await audit(user.id, user.username, "fbr-failed", "documents", String(docId), { errors: res.errors });
     return { ok: false as const, errors: res.errors, warnings: res.warnings };
   }
-  await db.insert(fbrLogs).values({
-    documentId: docId, usin: payload.usin, fbrInvoiceNo: res.fbrInvoiceNo, status: "synced",
-    requestPayload: payload as never,
-    responsePayload: { fbrInvoiceNo: res.fbrInvoiceNo, qrText: res.qrText, warnings: res.warnings } as never,
+  await db.transaction(async (tx) => {
+    await tx.insert(fbrLogs).values({
+      documentId: docId, usin: payload.usin, fbrInvoiceNo: res.fbrInvoiceNo, status: "synced",
+      requestPayload: payload as never,
+      responsePayload: { fbrInvoiceNo: res.fbrInvoiceNo, qrText: res.qrText, warnings: res.warnings } as never,
+    });
+    await tx.update(documents).set({
+      fbrStatus: "synced", fbrInvoiceNo: res.fbrInvoiceNo, fbrUsin: payload.usin,
+      fbrSyncedAt: new Date(), fbrQr: res.qrDataUrl,
+    }).where(eq(documents.id, docId));
+    await audit(user.id, user.username, "fbr-synced", "documents", String(docId), { fbrInvoiceNo: res.fbrInvoiceNo, usin: payload.usin }, tx);
   });
-  await db.update(documents).set({
-    fbrStatus: "synced", fbrInvoiceNo: res.fbrInvoiceNo, fbrUsin: payload.usin,
-    fbrSyncedAt: new Date(), fbrQr: res.qrDataUrl,
-  }).where(eq(documents.id, docId));
-  await audit(user.id, user.username, "fbr-synced", "documents", String(docId), { fbrInvoiceNo: res.fbrInvoiceNo, usin: payload.usin });
   return { ok: true as const, fbrInvoiceNo: res.fbrInvoiceNo, usin: payload.usin, qrDataUrl: res.qrDataUrl, warnings: res.warnings };
 }
 
@@ -114,9 +121,9 @@ export async function POST(req: Request) {
     if (errors.length) return NextResponse.json({ ok: false, errors });
     return NextResponse.json({
       ok: true,
-      message: s.environment === "production" && s.apiToken
-        ? `Production endpoint reachable (POS ${s.posId}). Live PRAL submission enabled.`
-        : `Sandbox simulator reachable (POS ${s.posId}). Invoices will be validated + issued IRN/QR in sandbox mode.`,
+      message: s.environment === "production"
+        ? `Production mode selected (POS ${s.posId}), but live PRAL submission is not connected. Sync is blocked until the connector is configured.`
+        : `Sandbox simulator ready (POS ${s.posId}). Invoices will be validated and issued simulated IRN/QR values in sandbox mode.`,
     });
   }
 

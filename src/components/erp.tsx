@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 
 export async function api<T = unknown>(url: string, opts?: RequestInit): Promise<T> {
@@ -9,18 +9,43 @@ export async function api<T = unknown>(url: string, opts?: RequestInit): Promise
   return data as T;
 }
 
-export function useApi<T>(url: string | null, deps: unknown[] = []) {
+type ApiRequest = { url: string; version: number };
+
+export function useApi<T>(url: string | null) {
   const [data, setData] = useState<T | null>(null);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const reload = async () => {
-    if (!url) return;
-    setLoading(true);
-    try { setData(await api<T>(url)); setError(""); } catch (e) { setError(e instanceof Error ? e.message : "Load failed"); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { reload(); // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  const [reloadVersion, setReloadVersion] = useState(0);
+  const [loadedRequest, setLoadedRequest] = useState<ApiRequest | null>(null);
+
+  // A stable request identity makes loading correct for URL changes and manual reloads
+  // without setting state synchronously from an effect.
+  const request = useMemo<ApiRequest | null>(
+    () => (url === null ? null : { url, version: reloadVersion }),
+    [url, reloadVersion],
+  );
+  const loading = request !== null && loadedRequest !== request;
+  const reload = useCallback(() => {
+    setReloadVersion((version) => version + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!request) return;
+    let active = true;
+
+    api<T>(request.url).then((result) => {
+      if (!active) return;
+      setData(result);
+      setError("");
+      setLoadedRequest(request);
+    }).catch((e) => {
+      if (!active) return;
+      setError(e instanceof Error ? e.message : "Load failed");
+      setLoadedRequest(request);
+    });
+
+    return () => { active = false; };
+  }, [request]);
+
   return { data, loading, error, reload, setData };
 }
 
@@ -130,10 +155,16 @@ export function SearchSelect({
 
   useEffect(() => {
     function onDocClick(e: MouseEvent) {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setQuery("");
+      }
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        setOpen(false);
+        setQuery("");
+      }
     }
     document.addEventListener("mousedown", onDocClick);
     document.addEventListener("keydown", onKey);
@@ -145,7 +176,6 @@ export function SearchSelect({
 
   useEffect(() => {
     if (!open) return;
-    setQuery("");
     const t = setTimeout(() => inputRef.current?.focus(), 30);
     return () => clearTimeout(t);
   }, [open]);
@@ -161,7 +191,7 @@ export function SearchSelect({
       <button
         type="button"
         disabled={disabled}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => { setQuery(""); setOpen((o) => !o); }}
         className={`${inputCls} flex items-center justify-between gap-2 text-left ${disabled ? "opacity-60" : "cursor-pointer"}`}>
         <span className={`truncate ${selected ? "text-slate-900" : "text-slate-400"}`}>
           {selected?.label ?? placeholder}
@@ -184,7 +214,7 @@ export function SearchSelect({
               <button
                 key={String(o.value)}
                 type="button"
-                onClick={() => { onChange(String(o.value)); setOpen(false); }}
+                onClick={() => { onChange(String(o.value)); setQuery(""); setOpen(false); }}
                 className={`block w-full truncate rounded-lg px-2.5 py-1.5 text-left text-sm ${
                   String(o.value) === String(value) ? "bg-indigo-600 text-white" : "text-slate-700 hover:bg-slate-100"
                 }`}>
@@ -592,24 +622,25 @@ export const DEPARTMENTS = [
  * Analytical cost distribution editor. Pick a department and a percentage per split;
  * the dialog blocks closing or saving while the total is not exactly 100%.
  */
-export function AnalyticalDialog({
-  open,
-  initial,
-  onClose,
-  onSave,
-}: {
+type AnalyticalDialogProps = {
   open: boolean;
   initial: AnalyticalSplit[];
   onClose: () => void;
   onSave: (splits: AnalyticalSplit[]) => void;
-}) {
-  const [rows, setRows] = useState<AnalyticalSplit[]>([{ department: "Showroom", percentage: 100 }]);
+};
 
-  useEffect(() => {
-    if (open) setRows(initial.length ? initial.map((r) => ({ ...r })) : [{ department: "Showroom", percentage: 100 }]);
-  }, [open, initial]);
-
+export function AnalyticalDialog({ open, ...props }: AnalyticalDialogProps) {
   if (!open) return null;
+  return <AnalyticalDialogContent key={JSON.stringify(props.initial)} {...props} />;
+}
+
+function AnalyticalDialogContent({ initial, onClose, onSave }: Omit<AnalyticalDialogProps, "open">) {
+  const [rows, setRows] = useState<AnalyticalSplit[]>(() =>
+    initial.length
+      ? initial.map((r) => ({ ...r }))
+      : [{ department: "Showroom", percentage: 100 }],
+  );
+
   const total = rows.reduce((a, r) => a + (Number(r.percentage) || 0), 0);
   const balanced = Math.abs(total - 100) < 0.001;
   const valid = balanced && rows.length > 0 && rows.every((r) => r.department && Number(r.percentage) > 0);

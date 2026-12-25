@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
 import { db } from "@/db";
 import { users, companies, branches } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
-import { verifyPassword, encodeSession, sessionCookie, clearSessionCookie, decodeSession, getUserPermissions } from "@/lib/auth";
+import { verifyLoginPassword, encodeSession, sessionCookie, clearSessionCookie, getSessionUser, getUserPermissions } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
+import { clearLoginFailures, loginRateLimit, recordLoginFailure } from "@/lib/rate-limit";
 
 export async function GET(req: Request) {
   await ensureSeed();
@@ -17,9 +17,7 @@ export async function GET(req: Request) {
     return NextResponse.json({ companies: companyRows, branches: branchRows });
   }
 
-  const cookieHeader = req.headers.get("cookie") ?? "";
-  const m = cookieHeader.match(/erp_session=([^;]+)/);
-  const user = decodeSession(m?.[1]);
+  const user = await getSessionUser();
   if (!user) return NextResponse.json({ user: null }, { status: 401 });
   const dbu = await db.select({ picture: users.picture }).from(users).where(eq(users.id, user.id)).limit(1);
   const company = user.companyId ? await db.select({ name: companies.name }).from(companies).where(eq(companies.id, user.companyId)).limit(1) : [];
@@ -35,8 +33,6 @@ export async function POST(req: Request) {
   await ensureSeed();
   const body = await req.json().catch(() => ({}));
   if (body.action === "logout") {
-    const jar = await cookies();
-    jar.set("erp_session", "", { maxAge: 0, path: "/" });
     const res = NextResponse.json({ ok: true });
     res.headers.set("Set-Cookie", clearSessionCookie());
     return res;
@@ -44,9 +40,20 @@ export async function POST(req: Request) {
 
   const { username, password } = body as { username?: string; password?: string };
   if (!username || !password) return NextResponse.json({ error: "Username and password required" }, { status: 400 });
+  const loginKey = username.trim().toLowerCase().slice(0, 60);
+  const limit = loginRateLimit(loginKey);
+  if (!limit.allowed) {
+    return NextResponse.json(
+      { error: "Too many failed login attempts. Try again later." },
+      { status: 429, headers: { "Retry-After": String(limit.retryAfter) } },
+    );
+  }
+
   const rows = await db.select().from(users).where(eq(users.username, username.trim())).limit(1);
   const u = rows[0];
-  if (!u || !u.active || !verifyPassword(password, u.passwordHash)) {
+  const passwordValid = verifyLoginPassword(password, u?.active ? u.passwordHash : undefined);
+  if (!u || !u.active || !passwordValid) {
+    recordLoginFailure(loginKey);
     return NextResponse.json({ error: "Invalid username or password" }, { status: 401 });
   }
 
@@ -76,6 +83,7 @@ export async function POST(req: Request) {
     branchName: branch?.name ?? null,
     allBranches: u.role === "admin" && selectedBranchId === null,
   };
+  clearLoginFailures(loginKey);
   const res = NextResponse.json({ ok: true, user: session });
   res.headers.set("Set-Cookie", sessionCookie(encodeSession(session)));
   return res;

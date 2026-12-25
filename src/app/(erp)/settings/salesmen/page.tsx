@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
 import { api, useApi, PageHead, Btn, Field, inputCls, Table, Badge, Modal, useToast, MultiImageUploader, MultiFileUploader } from "@/components/erp";
+import { UploadedImage } from "@/components/UploadedImage";
 
 type Sm = { id: number; name: string; phone: string | null; area: string | null; commissionRate: string; active: boolean; pictures: string | null; documents: string | null };
 
@@ -28,7 +29,7 @@ export default function SalesmenPage() {
           {(data?.rows ?? []).map((s) => (
             <tr key={s.id}>
               <td className="px-3 py-2"><div className="h-9 w-9 overflow-hidden rounded-full border bg-slate-100 grid place-items-center text-sm">
-                {s.pictures ? <img src={s.pictures.split(",")[0]} alt="" className="h-full w-full object-cover" /> : "🧑‍💼"}</div></td>
+                {s.pictures ? <UploadedImage src={s.pictures.split(",")[0]} alt="" width={36} height={36} className="h-full w-full object-cover" /> : "🧑‍💼"}</div></td>
               <td className="px-3 py-2 font-medium">{s.name}</td><td className="px-3 py-2">{s.phone ?? "—"}</td>
             <td className="px-3 py-2">{s.area ?? "—"}</td><td className="px-3 py-2">{s.commissionRate}%</td>
             <td className="px-3 py-2 text-xs">{((s.pictures?.split(",").filter(Boolean).length ?? 0) + (s.documents?.split(",").filter(Boolean).length ?? 0)) || "—"}</td>

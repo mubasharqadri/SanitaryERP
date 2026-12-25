@@ -12,6 +12,7 @@ type Check = { name: string; status: "pass" | "warn" | "fail"; detail: string };
 export async function GET() {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (user.role !== "admin") return NextResponse.json({ error: "Admin only" }, { status: 403 });
   await ensureSeed();
   const checks: Check[] = [];
 

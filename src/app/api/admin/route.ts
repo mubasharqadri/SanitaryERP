@@ -72,9 +72,10 @@ export async function POST(req: Request) {
   const entity = body.entity as string;
   const d = body.data ?? {};
   if (entity === "users") {
+    if (!d.password) return NextResponse.json({ error: "Password is required for a new user" }, { status: 400 });
     try {
       const rows = await db.insert(users).values({
-        username: d.username, passwordHash: hashPassword(d.password || "123456"),
+        username: d.username, passwordHash: hashPassword(d.password),
         fullName: d.fullName || d.username, role: d.role || "user",
         companyId: d.companyId ? Number(d.companyId) : null, branchId: d.branchId ? Number(d.branchId) : null, active: d.active ?? true,
       }).returning();

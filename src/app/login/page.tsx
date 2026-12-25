@@ -96,7 +96,7 @@ function LoginForm() {
           </button>
         </form>
         <div className="mt-5 rounded-xl bg-slate-50 p-3 text-xs text-slate-500">
-          <b>Demo accounts:</b> admin / admin123 · cashier / cash123
+          Initial credentials are provided by your administrator. Contact them if you cannot sign in.
         </div>
         <div className="mt-4 text-center text-sm">
           <Link href="/" className="text-indigo-600 hover:underline">← Back to Storefront</Link>

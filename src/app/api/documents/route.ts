@@ -58,43 +58,46 @@ export async function POST(req: Request) {
     const writeScope = await resolveWriteScope(user as ScopedUser, src[0].companyId, src[0].branchId);
     const srcLines = await db.select().from(documentLines).where(eq(documentLines.documentId, srcId));
     const date = todayISO();
-    const docNo = await nextDocNo(target, date);
-    const dRows = await db.insert(documents).values({
-      docType: target, docNo, date,
-      partyId: src[0].partyId, warehouseId: src[0].warehouseId, salesmanId: src[0].salesmanId,
-      currencyId: src[0].currencyId, exchangeRate: src[0].exchangeRate,
-      subtotal: src[0].subtotal, discountPct: src[0].discountPct, discountLumpsum: src[0].discountLumpsum,
-      salesTax: src[0].salesTax, salesTaxRate: src[0].salesTaxRate,
-      furtherTax: src[0].furtherTax, furtherTaxRate: src[0].furtherTaxRate,
-      incomeTax: src[0].incomeTax, aitRate: src[0].aitRate, aitAmount: src[0].aitAmount,
-      aitSection: src[0].aitSection, buyerFilerStatus: src[0].buyerFilerStatus,
-      transportCharges: src[0].transportCharges, laborCharges: src[0].laborCharges,
-      grandTotal: src[0].grandTotal, paidAmount: "0", paymentMode: "credit",
-      status: target === "SO" || target === "PO" ? "Open" : "Posted",
-      fbrStatus: "not_synced",
-       convertedFromId: srcId, companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
-       notes: `Converted from ${src[0].docType} ${src[0].docNo}`,
-    }).returning();
-    const newDoc = dRows[0];
-    const plines = [];
-    for (const l of srcLines) {
-      await db.insert(documentLines).values({
-        documentId: newDoc.id, itemId: l.itemId, description: l.description, qty: l.qty,
-        unit: l.unit, rate: l.rate, discountPct: l.discountPct, discountAmt: l.discountAmt, amount: l.amount,
-        returnCondition: l.returnCondition ?? "normal",
-      });
-      plines.push({ itemId: l.itemId, qty: num(l.qty), rate: num(l.rate), returnCondition: l.returnCondition ?? "normal" });
-    }
-    const dir = STOCK_DIR[target] ?? "none";
-    await postStock(newDoc.id, target, date, newDoc.warehouseId, plines, dir, `${target} ${docNo}`, writeScope.companyId, writeScope.branchId);
-    await postFinancialVoucher({
-      docId: newDoc.id, docType: target, docNo, date, partyId: newDoc.partyId,
-      grandTotal: num(newDoc.grandTotal), paidAmount: 0, paymentMode: "credit",
-      salesTax: num(newDoc.salesTax), furtherTax: num(newDoc.furtherTax), aitAmount: num(newDoc.aitAmount),
-      createdBy: user.id, companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: newDoc.currencyId,
+    const newDoc = await db.transaction(async (tx) => {
+      const docNo = await nextDocNo(target, date, tx);
+      const dRows = await tx.insert(documents).values({
+        docType: target, docNo, date,
+        partyId: src[0].partyId, warehouseId: src[0].warehouseId, salesmanId: src[0].salesmanId,
+        currencyId: src[0].currencyId, exchangeRate: src[0].exchangeRate,
+        subtotal: src[0].subtotal, discountPct: src[0].discountPct, discountLumpsum: src[0].discountLumpsum,
+        salesTax: src[0].salesTax, salesTaxRate: src[0].salesTaxRate,
+        furtherTax: src[0].furtherTax, furtherTaxRate: src[0].furtherTaxRate,
+        incomeTax: src[0].incomeTax, aitRate: src[0].aitRate, aitAmount: src[0].aitAmount,
+        aitSection: src[0].aitSection, buyerFilerStatus: src[0].buyerFilerStatus,
+        transportCharges: src[0].transportCharges, laborCharges: src[0].laborCharges,
+        grandTotal: src[0].grandTotal, paidAmount: "0", paymentMode: "credit",
+        status: target === "SO" || target === "PO" ? "Open" : "Posted",
+        fbrStatus: "not_synced",
+        convertedFromId: srcId, companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
+        notes: `Converted from ${src[0].docType} ${src[0].docNo}`,
+      }).returning();
+      const createdDoc = dRows[0];
+      const plines = [];
+      for (const l of srcLines) {
+        await tx.insert(documentLines).values({
+          documentId: createdDoc.id, itemId: l.itemId, description: l.description, qty: l.qty,
+          unit: l.unit, rate: l.rate, discountPct: l.discountPct, discountAmt: l.discountAmt, amount: l.amount,
+          returnCondition: l.returnCondition ?? "normal",
+        });
+        plines.push({ itemId: l.itemId, qty: num(l.qty), rate: num(l.rate), returnCondition: l.returnCondition ?? "normal" });
+      }
+      const dir = STOCK_DIR[target] ?? "none";
+      await postStock(createdDoc.id, target, date, createdDoc.warehouseId, plines, dir, `${target} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
+      await postFinancialVoucher({
+        docId: createdDoc.id, docType: target, docNo, date, partyId: createdDoc.partyId,
+        grandTotal: num(createdDoc.grandTotal), paidAmount: 0, paymentMode: "credit",
+        salesTax: num(createdDoc.salesTax), furtherTax: num(createdDoc.furtherTax), aitAmount: num(createdDoc.aitAmount),
+        createdBy: user.id, companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: createdDoc.currencyId,
+      }, tx);
+      await tx.update(documents).set({ status: "Invoiced" }).where(eq(documents.id, srcId));
+      await audit(user.id, user.username, "create", "documents", String(createdDoc.id), { convertedFrom: srcId, target }, tx);
+      return createdDoc;
     });
-    await db.update(documents).set({ status: "Invoiced" }).where(eq(documents.id, srcId));
-    await audit(user.id, user.username, "create", "documents", String(newDoc.id), { convertedFrom: srcId, target });
     return NextResponse.json({ document: newDoc });
   }
 
@@ -104,16 +107,17 @@ export async function POST(req: Request) {
     const statusScope = scopedWhere(user as ScopedUser, documents.companyId, documents.branchId, { branchOperational: true });
     const docRows = await db.select().from(documents).where(and(eq(documents.id, docId), statusScope)).limit(1);
     if (!docRows[0]) return NextResponse.json({ error: "Document not found in your selected company/branch" }, { status: 404 });
-    if (docRows[0] && sVal === "Cancelled") {
-      if (docRows[0].fbrStatus === "synced") {
-        return NextResponse.json({ error: "Synced FBR invoices cannot be cancelled. Issue a Sales Return instead." }, { status: 400 });
-      }
-      // Cancel stocks & vouchers
-      await db.delete(stockLedger).where(eq(stockLedger.documentId, docId));
-      await db.update(vouchers).set({ status: "Cancelled", narration: sql`concat('CANCELLED - ', narration)` }).where(eq(vouchers.documentId, docId));
+    if (sVal === "Cancelled" && docRows[0].fbrStatus === "synced") {
+      return NextResponse.json({ error: "Synced FBR invoices cannot be cancelled. Issue a Sales Return instead." }, { status: 400 });
     }
-    await db.update(documents).set({ status: sVal }).where(eq(documents.id, docId));
-    await audit(user.id, user.username, "update-status", "documents", String(docId), { status: sVal });
+    await db.transaction(async (tx) => {
+      if (sVal === "Cancelled") {
+        await tx.delete(stockLedger).where(eq(stockLedger.documentId, docId));
+        await tx.update(vouchers).set({ status: "Cancelled", narration: sql`concat('CANCELLED - ', narration)` }).where(eq(vouchers.documentId, docId));
+      }
+      await tx.update(documents).set({ status: sVal }).where(and(eq(documents.id, docId), statusScope));
+      await audit(user.id, user.username, "update-status", "documents", String(docId), { status: sVal }, tx);
+    });
     return NextResponse.json({ ok: true });
   }
 
@@ -181,64 +185,67 @@ export async function POST(req: Request) {
   const aitSection = (lines.some((l) => l.aitSection !== "none") ? (lines.find((l) => l.aitSection !== "none")!.aitSection) : "none") as AitSection;
   const aitRate = first.subtotal ? round2((aitAmount / first.subtotal) * 100) : 0;
 
-  const docNo = await nextDocNo(docType, date);
-  const dRows = await db.insert(documents).values({
-    docType, docNo, date,
-    partyId,
-    warehouseId: h.warehouseId ? Number(h.warehouseId) : null,
-    salesmanId: h.salesmanId ? Number(h.salesmanId) : null,
-    currencyId: h.currencyId ? Number(h.currencyId) : null,
-    exchangeRate: String(h.exchangeRate ?? 1),
-    subtotal: String(first.subtotal), discountPct: String(h.discountPct ?? 0),
-    discountLumpsum: String(h.discountLumpsum ?? 0),
-    salesTax: String(salesTax), salesTaxRate: String(globalRate),
-    furtherTax: String(furtherTax),
-    furtherTaxRate: String(furtherTax > 0 ? num(tax.furtherTaxRate) : 0),
-    incomeTax: String(aitAmount),
-    aitRate: String(aitRate), aitAmount: String(aitAmount),
-    aitSection, buyerFilerStatus: filer,
-    transportCharges: String(h.transportCharges ?? 0), laborCharges: String(h.laborCharges ?? 0),
-    grandTotal: String(grandTotal), paidAmount: String(h.paidAmount ?? 0),
-    paymentMode: h.paymentMode || "credit",
-    status: h.status || (docType === "SO" || docType === "PO" ? "Open" : "Posted"),
-    fbrStatus: FBR_TYPES.includes(docType) ? "not_synced" : "not_required",
-    validUntil: h.validUntil || null, notes: h.notes || null,
-    documents: h.documents || null,
-    linkedInvoiceId,
-    walkinName: h.walkinName || null, walkinContact: h.walkinContact || null,
-    walkinPhone: h.walkinPhone || null, walkinAddress: h.walkinAddress || null, walkinCity: h.walkinCity || null,
-    companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
-  }).returning();
-  const doc = dRows[0];
-  for (let idx = 0; idx < lines.length; idx++) {
-    const l = lines[idx];
-    const rawL = rawLines[idx];
-    let desc = l.description || "";
-    if (l.itemId) {
-      const it = await db.select().from(items).where(eq(items.id, Number(l.itemId))).limit(1);
-      if (it[0] && !desc) desc = it[0].name;
+  const doc = await db.transaction(async (tx) => {
+    const docNo = await nextDocNo(docType, date, tx);
+    const dRows = await tx.insert(documents).values({
+      docType, docNo, date,
+      partyId,
+      warehouseId: h.warehouseId ? Number(h.warehouseId) : null,
+      salesmanId: h.salesmanId ? Number(h.salesmanId) : null,
+      currencyId: h.currencyId ? Number(h.currencyId) : null,
+      exchangeRate: String(h.exchangeRate ?? 1),
+      subtotal: String(first.subtotal), discountPct: String(h.discountPct ?? 0),
+      discountLumpsum: String(h.discountLumpsum ?? 0),
+      salesTax: String(salesTax), salesTaxRate: String(globalRate),
+      furtherTax: String(furtherTax),
+      furtherTaxRate: String(furtherTax > 0 ? num(tax.furtherTaxRate) : 0),
+      incomeTax: String(aitAmount),
+      aitRate: String(aitRate), aitAmount: String(aitAmount),
+      aitSection, buyerFilerStatus: filer,
+      transportCharges: String(h.transportCharges ?? 0), laborCharges: String(h.laborCharges ?? 0),
+      grandTotal: String(grandTotal), paidAmount: String(h.paidAmount ?? 0),
+      paymentMode: h.paymentMode || "credit",
+      status: h.status || (docType === "SO" || docType === "PO" ? "Open" : "Posted"),
+      fbrStatus: FBR_TYPES.includes(docType) ? "not_synced" : "not_required",
+      validUntil: h.validUntil || null, notes: h.notes || null,
+      documents: h.documents || null,
+      linkedInvoiceId,
+      walkinName: h.walkinName || null, walkinContact: h.walkinContact || null,
+      walkinPhone: h.walkinPhone || null, walkinAddress: h.walkinAddress || null, walkinCity: h.walkinCity || null,
+      companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
+    }).returning();
+    const createdDoc = dRows[0];
+    for (let idx = 0; idx < lines.length; idx++) {
+      const l = lines[idx];
+      const rawL = rawLines[idx];
+      let desc = l.description || "";
+      if (l.itemId) {
+        const it = await tx.select().from(items).where(eq(items.id, Number(l.itemId))).limit(1);
+        if (it[0] && !desc) desc = it[0].name;
+      }
+      await tx.insert(documentLines).values({
+        documentId: createdDoc.id, itemId: l.itemId ? Number(l.itemId) : null,
+        description: desc || null, qty: String(l.qty), unit: l.unit || "PCS",
+        rate: String(l.rate), discountPct: String(l.discountPct ?? 0),
+        discountAmt: String(l.discountAmt), amount: String(l.amount),
+        returnCondition: rawL?.returnCondition || "normal",
+        itemType: l.itemType, salesTaxRate: String(l.salesTaxRate), salesTax: String(l.salesTax),
+        furtherTaxRate: String(l.furtherTaxRate), furtherTax: String(l.furtherTax),
+        taxExempt: l.taxExempt,
+        aitSection: l.aitSection, aitRate: String(l.aitRate), aitAmount: String(l.aitAmount),
+      });
     }
-    await db.insert(documentLines).values({
-      documentId: doc.id, itemId: l.itemId ? Number(l.itemId) : null,
-      description: desc || null, qty: String(l.qty), unit: l.unit || "PCS",
-      rate: String(l.rate), discountPct: String(l.discountPct ?? 0),
-      discountAmt: String(l.discountAmt), amount: String(l.amount),
-      returnCondition: rawL?.returnCondition || "normal",
-      itemType: l.itemType, salesTaxRate: String(l.salesTaxRate), salesTax: String(l.salesTax),
-      furtherTaxRate: String(l.furtherTaxRate), furtherTax: String(l.furtherTax),
-      taxExempt: l.taxExempt,
-      aitSection: l.aitSection, aitRate: String(l.aitRate), aitAmount: String(l.aitAmount),
-    });
-  }
-  const dir = STOCK_DIR[docType] ?? "none";
-  await postStock(doc.id, docType, date, doc.warehouseId, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal" })), dir, `${docType} ${docNo}`, writeScope.companyId, writeScope.branchId);
-  await postFinancialVoucher({
-    docId: doc.id, docType, docNo, date, partyId: doc.partyId,
-    grandTotal, paidAmount: num(h.paidAmount), paymentMode: doc.paymentMode,
-    salesTax, furtherTax, aitAmount,
-    createdBy: user.id, companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: doc.currencyId,
+    const dir = STOCK_DIR[docType] ?? "none";
+    await postStock(createdDoc.id, docType, date, createdDoc.warehouseId, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal" })), dir, `${docType} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
+    await postFinancialVoucher({
+      docId: createdDoc.id, docType, docNo, date, partyId: createdDoc.partyId,
+      grandTotal, paidAmount: num(h.paidAmount), paymentMode: createdDoc.paymentMode,
+      salesTax, furtherTax, aitAmount,
+      createdBy: user.id, companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: createdDoc.currencyId,
+    }, tx);
+    await audit(user.id, user.username, "create", "documents", String(createdDoc.id), { docType, docNo, grandTotal, salesTax, furtherTax, ait: aitAmount }, tx);
+    return createdDoc;
   });
-  await audit(user.id, user.username, "create", "documents", String(doc.id), { docType, docNo, grandTotal, salesTax, furtherTax, ait: aitAmount });
 
   // Auto-sync to FBR
   let fbrResult: unknown = null;
@@ -275,10 +282,12 @@ export async function PUT(req: Request) {
 
   // Handle Cancel action via PUT
   if (body.action === "cancel") {
-    await db.delete(stockLedger).where(eq(stockLedger.documentId, id));
-    await db.update(vouchers).set({ status: "Cancelled", narration: sql`concat('CANCELLED - ', narration)` }).where(eq(vouchers.documentId, id));
-    await db.update(documents).set({ status: "Cancelled" }).where(eq(documents.id, id));
-    await audit(user.id, user.username, "cancel", "documents", String(id), {});
+    await db.transaction(async (tx) => {
+      await tx.delete(stockLedger).where(eq(stockLedger.documentId, id));
+      await tx.update(vouchers).set({ status: "Cancelled", narration: sql`concat('CANCELLED - ', narration)` }).where(eq(vouchers.documentId, id));
+      await tx.update(documents).set({ status: "Cancelled" }).where(and(eq(documents.id, id), editScope));
+      await audit(user.id, user.username, "cancel", "documents", String(id), {}, tx);
+    });
     return NextResponse.json({ ok: true });
   }
 
@@ -339,79 +348,81 @@ export async function PUT(req: Request) {
   const aitSection = (lines.some((l) => l.aitSection !== "none") ? (lines.find((l) => l.aitSection !== "none")!.aitSection) : "none") as AitSection;
   const aitRate = first.subtotal ? round2((aitAmount / first.subtotal) * 100) : 0;
 
-  // Revert/Delete old lines, stock ledger & vouchers
-  await db.delete(stockLedger).where(eq(stockLedger.documentId, id));
-  const oldVchs = await db.select().from(vouchers).where(eq(vouchers.documentId, id));
-  for (const v of oldVchs) {
-    await db.delete(voucherLines).where(eq(voucherLines.voucherId, v.id));
-    await db.delete(vouchers).where(eq(vouchers.id, v.id));
-  }
-  await db.delete(documentLines).where(eq(documentLines.documentId, id));
-
-  // Update document
-  await db.update(documents).set({
-    date,
-    partyId,
-    warehouseId: h.warehouseId ? Number(h.warehouseId) : null,
-    salesmanId: h.salesmanId ? Number(h.salesmanId) : null,
-    currencyId: h.currencyId ? Number(h.currencyId) : null,
-    exchangeRate: String(h.exchangeRate ?? 1),
-    subtotal: String(first.subtotal), discountPct: String(h.discountPct ?? 0),
-    discountLumpsum: String(h.discountLumpsum ?? 0),
-    salesTax: String(salesTax), salesTaxRate: String(globalRate),
-    furtherTax: String(furtherTax),
-    furtherTaxRate: String(furtherTax > 0 ? num(tax.furtherTaxRate) : 0),
-    incomeTax: String(aitAmount),
-    aitRate: String(aitRate), aitAmount: String(aitAmount),
-    aitSection, buyerFilerStatus: filer,
-    transportCharges: String(h.transportCharges ?? 0), laborCharges: String(h.laborCharges ?? 0),
-    grandTotal: String(grandTotal), paidAmount: String(h.paidAmount ?? 0),
-    paymentMode: h.paymentMode || "credit",
-    status: h.status || oldDoc.status,
-    validUntil: h.validUntil || null, notes: h.notes || null,
-    documents: h.documents || null,
-    linkedInvoiceId,
-    walkinName: h.walkinName !== undefined ? (h.walkinName || null) : oldDoc.walkinName,
-    walkinContact: h.walkinContact !== undefined ? (h.walkinContact || null) : oldDoc.walkinContact,
-    walkinPhone: h.walkinPhone !== undefined ? (h.walkinPhone || null) : oldDoc.walkinPhone,
-    walkinAddress: h.walkinAddress !== undefined ? (h.walkinAddress || null) : oldDoc.walkinAddress,
-    walkinCity: h.walkinCity !== undefined ? (h.walkinCity || null) : oldDoc.walkinCity,
-    companyId: writeScope.companyId, branchId: writeScope.branchId, updatedAt: new Date(),
-  }).where(eq(documents.id, id));
-
-  // Insert new lines
-  for (let idx = 0; idx < lines.length; idx++) {
-    const l = lines[idx];
-    const rawL = rawLines[idx];
-    let desc = l.description || "";
-    if (l.itemId) {
-      const it = await db.select().from(items).where(eq(items.id, Number(l.itemId))).limit(1);
-      if (it[0] && !desc) desc = it[0].name;
+  await db.transaction(async (tx) => {
+    // Revert/Delete old lines, stock ledger & vouchers
+    await tx.delete(stockLedger).where(eq(stockLedger.documentId, id));
+    const oldVchs = await tx.select().from(vouchers).where(eq(vouchers.documentId, id));
+    for (const v of oldVchs) {
+      await tx.delete(voucherLines).where(eq(voucherLines.voucherId, v.id));
+      await tx.delete(vouchers).where(eq(vouchers.id, v.id));
     }
-    await db.insert(documentLines).values({
-      documentId: id, itemId: l.itemId ? Number(l.itemId) : null,
-      description: desc || null, qty: String(l.qty), unit: l.unit || "PCS",
-      rate: String(l.rate), discountPct: String(l.discountPct ?? 0),
-      discountAmt: String(l.discountAmt), amount: String(l.amount),
-      returnCondition: rawL?.returnCondition || "normal",
-      itemType: l.itemType, salesTaxRate: String(l.salesTaxRate), salesTax: String(l.salesTax),
-      furtherTaxRate: String(l.furtherTaxRate), furtherTax: String(l.furtherTax),
-      taxExempt: l.taxExempt,
-      aitSection: l.aitSection, aitRate: String(l.aitRate), aitAmount: String(l.aitAmount),
-    });
-  }
+    await tx.delete(documentLines).where(eq(documentLines.documentId, id));
 
-  // Re-post stock ledger + financial vouchers
-  const dir = STOCK_DIR[docType] ?? "none";
-  await postStock(id, docType, date, h.warehouseId ? Number(h.warehouseId) : null, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal" })), dir, `${docType} ${oldDoc.docNo}`, writeScope.companyId, writeScope.branchId);
-  await postFinancialVoucher({
-    docId: id, docType, docNo: oldDoc.docNo, date, partyId,
-    grandTotal, paidAmount: num(h.paidAmount), paymentMode: h.paymentMode || "credit",
-    salesTax, furtherTax, aitAmount,
-    createdBy: user.id, companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: oldDoc.currencyId,
+    // Update document
+    await tx.update(documents).set({
+      date,
+      partyId,
+      warehouseId: h.warehouseId ? Number(h.warehouseId) : null,
+      salesmanId: h.salesmanId ? Number(h.salesmanId) : null,
+      currencyId: h.currencyId ? Number(h.currencyId) : null,
+      exchangeRate: String(h.exchangeRate ?? 1),
+      subtotal: String(first.subtotal), discountPct: String(h.discountPct ?? 0),
+      discountLumpsum: String(h.discountLumpsum ?? 0),
+      salesTax: String(salesTax), salesTaxRate: String(globalRate),
+      furtherTax: String(furtherTax),
+      furtherTaxRate: String(furtherTax > 0 ? num(tax.furtherTaxRate) : 0),
+      incomeTax: String(aitAmount),
+      aitRate: String(aitRate), aitAmount: String(aitAmount),
+      aitSection, buyerFilerStatus: filer,
+      transportCharges: String(h.transportCharges ?? 0), laborCharges: String(h.laborCharges ?? 0),
+      grandTotal: String(grandTotal), paidAmount: String(h.paidAmount ?? 0),
+      paymentMode: h.paymentMode || "credit",
+      status: h.status || oldDoc.status,
+      validUntil: h.validUntil || null, notes: h.notes || null,
+      documents: h.documents || null,
+      linkedInvoiceId,
+      walkinName: h.walkinName !== undefined ? (h.walkinName || null) : oldDoc.walkinName,
+      walkinContact: h.walkinContact !== undefined ? (h.walkinContact || null) : oldDoc.walkinContact,
+      walkinPhone: h.walkinPhone !== undefined ? (h.walkinPhone || null) : oldDoc.walkinPhone,
+      walkinAddress: h.walkinAddress !== undefined ? (h.walkinAddress || null) : oldDoc.walkinAddress,
+      walkinCity: h.walkinCity !== undefined ? (h.walkinCity || null) : oldDoc.walkinCity,
+      companyId: writeScope.companyId, branchId: writeScope.branchId, updatedAt: new Date(),
+    }).where(eq(documents.id, id));
+
+    // Insert new lines
+    for (let idx = 0; idx < lines.length; idx++) {
+      const l = lines[idx];
+      const rawL = rawLines[idx];
+      let desc = l.description || "";
+      if (l.itemId) {
+        const it = await tx.select().from(items).where(eq(items.id, Number(l.itemId))).limit(1);
+        if (it[0] && !desc) desc = it[0].name;
+      }
+      await tx.insert(documentLines).values({
+        documentId: id, itemId: l.itemId ? Number(l.itemId) : null,
+        description: desc || null, qty: String(l.qty), unit: l.unit || "PCS",
+        rate: String(l.rate), discountPct: String(l.discountPct ?? 0),
+        discountAmt: String(l.discountAmt), amount: String(l.amount),
+        returnCondition: rawL?.returnCondition || "normal",
+        itemType: l.itemType, salesTaxRate: String(l.salesTaxRate), salesTax: String(l.salesTax),
+        furtherTaxRate: String(l.furtherTaxRate), furtherTax: String(l.furtherTax),
+        taxExempt: l.taxExempt,
+        aitSection: l.aitSection, aitRate: String(l.aitRate), aitAmount: String(l.aitAmount),
+      });
+    }
+
+    // Re-post stock ledger + financial vouchers
+    const dir = STOCK_DIR[docType] ?? "none";
+    await postStock(id, docType, date, h.warehouseId ? Number(h.warehouseId) : null, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal" })), dir, `${docType} ${oldDoc.docNo}`, writeScope.companyId, writeScope.branchId, tx);
+    await postFinancialVoucher({
+      docId: id, docType, docNo: oldDoc.docNo, date, partyId,
+      grandTotal, paidAmount: num(h.paidAmount), paymentMode: h.paymentMode || "credit",
+      salesTax, furtherTax, aitAmount,
+      createdBy: user.id, companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: oldDoc.currencyId,
+    }, tx);
+
+    await audit(user.id, user.username, "update", "documents", String(id), { docNo: oldDoc.docNo }, tx);
   });
-
-  await audit(user.id, user.username, "update", "documents", String(id), { docNo: oldDoc.docNo });
   return NextResponse.json({ ok: true, grandTotal });
 }
 
@@ -426,7 +437,9 @@ export async function DELETE(req: Request) {
   if (rows[0]?.fbrStatus === "synced") {
     return NextResponse.json({ error: "FBR-synced invoice cannot be deleted (fiscal record). Issue a Sales Return (credit note) instead." }, { status: 400 });
   }
-  await deleteDocumentCascade(id);
-  await audit(user.id, user.username, "delete", "documents", String(id), {});
+  await db.transaction(async (tx) => {
+    await deleteDocumentCascade(id, tx);
+    await audit(user.id, user.username, "delete", "documents", String(id), {}, tx);
+  });
   return NextResponse.json({ ok: true });
 }

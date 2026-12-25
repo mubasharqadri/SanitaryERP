@@ -16,6 +16,8 @@ type Row = {
 type ReturnRow = { id: number; date: string; docType: string; docNo: string; party: string; qty: number; rate: number; value: number; condition: string; status: string };
 type Mode = "both" | "qty" | "value";
 
+const EMPTY_ROWS: Row[] = [];
+
 export default function StockPage() {
   const d = new Date();
   const [from, setFrom] = useState(`${d.getFullYear()}-01-01`);
@@ -26,10 +28,10 @@ export default function StockPage() {
   const [retFor, setRetFor] = useState<{ item: Row; rows: ReturnRow[] } | null>(null);
 
   const qs = `from=${from}&to=${to}&openingCut=${from}${itemId ? `&itemId=${itemId}` : ""}`;
-  const { data, loading, reload } = useApi<{ rows: Row[] }>(`/api/reports?type=stock&${qs}`, [from, to, itemId, view]);
+  const { data, loading, reload } = useApi<{ rows: Row[] }>(`/api/reports?type=stock&${qs}`);
   const { data: itemData } = useApi<{ items: Array<{ id: number; code: string; name: string; stock: number }> }>("/api/items");
 
-  const rows = data?.rows ?? [];
+  const rows = data?.rows ?? EMPTY_ROWS;
   const itemOptions: SearchOption[] = (itemData?.items ?? []).map((i) => ({
     value: i.id, label: `${i.code} — ${i.name}`, keywords: `${i.code} ${i.name}`,
   }));
