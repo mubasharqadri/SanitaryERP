@@ -10,6 +10,8 @@ import type { ScopedUser } from "@/lib/scope";
 
 const EMPTY_STATS = { products: 0, totalStock: 0, soldToday: 0, sold30: 0, invoices: 0 };
 
+export const dynamic = "force-dynamic";
+
 export async function GET() {
   await ensureSeed();
   const today = todayISO();

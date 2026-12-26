@@ -6,6 +6,8 @@ import { verifyLoginPassword, encodeSession, sessionCookie, clearSessionCookie, 
 import { ensureSeed } from "@/lib/seed";
 import { clearLoginFailures, loginRateLimit, recordLoginFailure } from "@/lib/rate-limit";
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   await ensureSeed();
   const url = new URL(req.url);

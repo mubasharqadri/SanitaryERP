@@ -7,6 +7,8 @@ import { ensureSeed } from "@/lib/seed";
 import { audit } from "@/lib/posting";
 import { scopedWhere, type ScopedUser } from "@/lib/scope";
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

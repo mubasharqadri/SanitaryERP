@@ -18,8 +18,11 @@ function requiredSessionSecret(): string {
   return secret;
 }
 
-const SECRET = requiredSessionSecret();
-
+// The secret is read lazily in sign() rather than at module import time:
+// `next build` imports route modules without executing them, and must be
+// able to finish without runtime credentials. The first real sign/decode
+// at runtime still fails fast (decodeSession fails closed by returning
+// null) when SESSION_SECRET is missing or too short.
 function secureCookieAttribute(): string {
   return process.env.NODE_ENV === "production" ? "; Secure" : "";
 }
@@ -65,7 +68,7 @@ export function verifyLoginPassword(password: string, stored?: string): boolean 
 }
 
 function sign(payload: string): string {
-  return createHmac("sha256", SECRET).update(payload).digest("hex");
+  return createHmac("sha256", requiredSessionSecret()).update(payload).digest("hex");
 }
 
 export function encodeSession(u: SessionUser): string {

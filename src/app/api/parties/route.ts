@@ -30,6 +30,8 @@ async function balances(partyId: number, type: string, user: ScopedUser) {
   return { invoiced, returned, settled, balance: invoiced - returned - settled };
 }
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

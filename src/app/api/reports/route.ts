@@ -8,6 +8,8 @@ import { num, todayISO } from "@/lib/utils";
 import { stockMap } from "@/app/api/items/route";
 import { scopedWhere, type ScopedUser } from "@/lib/scope";
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

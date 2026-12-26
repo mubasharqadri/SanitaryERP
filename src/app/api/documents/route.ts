@@ -17,6 +17,8 @@ const STOCK_DIR: Record<string, "in" | "out" | "none"> = {
 const SALES_SIDE = ["QUOT", "SO", "SINV", "POS", "SRET"];
 const FBR_TYPES = ["SINV", "POS", "SRET"];
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

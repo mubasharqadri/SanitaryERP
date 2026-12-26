@@ -9,6 +9,8 @@ import { getTaxSettings, aitRateFor, type AitSection, type FilerStatus } from "@
 import { audit } from "@/lib/posting";
 
 /* GET → { settings, summary? }  summary when ?month=YYYY-MM (or ?from&to) */
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

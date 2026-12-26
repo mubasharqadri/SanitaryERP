@@ -9,6 +9,8 @@ import { getFbrSettings, buildFbrPayload, submitToFbr, validateFbrPayload, FBR_D
 import { validateNTN, validateSTRN } from "@/lib/tax";
 import { audit } from "@/lib/posting";
 
+export const dynamic = "force-dynamic";
+
 export async function syncDocument(docId: number, user: { id: number; username: string }) {
   const built = await buildFbrPayload(docId);
   if ("error" in built) {
