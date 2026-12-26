@@ -3,7 +3,7 @@ import { useState } from "react";
 import { api, useApi, PageHead, Btn, Field, inputCls, SearchInput, Table, Badge, Modal, money, useToast, LetterheadPrintWrapper, MultiFileUploader, SearchSelect, AnalyticalField, useLetterhead, type SearchOption } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
 
-type V = { id: number; voucherType: string; voucherNo: string; date: string; narration: string | null; totalDebit: string; totalCredit: string; partyId: number | null; documentId: number | null; status: string; documents: string | null };
+type V = { id: number; voucherType: string; voucherNo: string; date: string; narration: string | null; totalDebit: string; totalCredit: string; partyId: number | null; documentId: number | null; status: string; documents: string | null; chequeStatus?: string | null; chequeNo?: string | null; flow?: string | null; kind?: string | null };
 type VL = { accountId: number; debit: number; credit: number; narration: string; partyId: number | null; analyticalDistribution: string; chequeNo: string; chequeDate: string };
 
 const TYPES = ["JV", "BRV", "BPV", "CRV", "CPV", "ADJ"];
@@ -172,7 +172,7 @@ export default function VouchersPage() {
               <td className="px-3 py-2 text-xs">{v.narration ?? "—"}</td>
               <td className="px-3 py-2 text-right">{money(v.totalDebit)}</td>
               <td className="px-3 py-2 text-right">{money(v.totalCredit)}</td>
-              <td className="px-3 py-2"><Badge tone={v.status === "Cancelled" ? "red" : "green"}>{v.status}</Badge></td>
+              <td className="px-3 py-2"><Badge tone={v.status === "Cancelled" ? "red" : "green"}>{v.status}</Badge>{v.chequeStatus === "pending" && <span className="ml-1"><Badge tone="amber">⏳ Chq pending{v.chequeNo ? ` ${v.chequeNo}` : ""}</Badge></span>}{v.chequeStatus === "cleared" && <span className="ml-1"><Badge tone="green">✓ Chq cleared</Badge></span>}{v.chequeStatus === "bounced" && <span className="ml-1"><Badge tone="red">✗ Chq bounced</Badge></span>}</td>
               <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
                 <button className="text-xs font-semibold text-indigo-600 hover:underline" onClick={async () => setView(await api(`/api/vouchers?id=${v.id}`))}>👁 View</button>
                 {v.status !== "Cancelled" && (

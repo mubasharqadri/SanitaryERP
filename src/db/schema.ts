@@ -491,6 +491,22 @@ export const vouchers = pgTable(
     createdBy: integer("created_by").references(() => users.id, { onDelete: "set null" }),
     totalDebit: numeric("total_debit", { precision: 14, scale: 2 }).notNull().default("0"),
     totalCredit: numeric("total_credit", { precision: 14, scale: 2 }).notNull().default("0"),
+    // Receipts & Payments flow: 'in' = money in from party (customer receipt / vendor refund),
+    // 'out' = money out to party (vendor payment / customer refund). Drives party outstanding.
+    flow: varchar("flow", { length: 10 }),
+    kind: varchar("kind", { length: 30 }), // receipt | payment | refund
+    paymentMode: varchar("payment_mode", { length: 20 }), // cash | bank | cheque
+    earlyDiscount: numeric("early_discount", { precision: 14, scale: 2 }).notNull().default("0"),
+    discount: numeric("discount", { precision: 14, scale: 2 }).notNull().default("0"),
+    // Cheque instrument (received or issued). Pending cheques sit in 1110/1115 and do NOT
+    // count toward party settlement until cleared by an authorized user.
+    chequeNo: varchar("cheque_no", { length: 60 }),
+    chequeDate: date("cheque_date"),
+    chequeAmount: numeric("cheque_amount", { precision: 14, scale: 2 }),
+    chequeStatus: varchar("cheque_status", { length: 20 }), // pending | cleared | bounced
+    clearedBy: integer("cleared_by").references(() => users.id, { onDelete: "set null" }),
+    clearedAt: timestamp("cleared_at"),
+    clearedDate: date("cleared_date"),
     status: varchar("status", { length: 20 }).notNull().default("Posted"),
     documents: text("documents"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -510,6 +526,10 @@ export const vouchers = pgTable(
       sql`${t.voucherType} in ('JV','BRV','BPV','CRV','CPV','ADJ','SINV','PINV','POS')`
     ),
     check("vouchers_status_chk", sql`${t.status} in ('Posted','Cancelled')`),
+    check("vouchers_flow_chk", sql`${t.flow} is null or ${t.flow} in ('in','out')`),
+    check("vouchers_chq_chk", sql`${t.chequeStatus} is null or ${t.chequeStatus} in ('pending','cleared','bounced')`),
+    check("vouchers_early_chk", sql`${t.earlyDiscount} >= 0`),
+    check("vouchers_disc_chk", sql`${t.discount} >= 0`),
     check("vouchers_dr_chk", sql`${t.totalDebit} >= 0`),
     check("vouchers_cr_chk", sql`${t.totalCredit} >= 0`),
   ]
@@ -539,6 +559,37 @@ export const voucherLines = pgTable(
     check("voucher_lines_dr_chk", sql`${t.debit} >= 0`),
     check("voucher_lines_cr_chk", sql`${t.credit} >= 0`),
   ]
+);
+
+/* ============ Payment promises (customer waada / our waada to vendor) ============ */
+export const paymentPromises = pgTable(
+  "payment_promises",
+  {
+    id: serial("id").primaryKey(),
+    partyId: integer("party_id").references(() => parties.id, { onDelete: "set null" }),
+    voucherId: integer("voucher_id").references(() => vouchers.id, { onDelete: "set null" }),
+    // 'receivable' = customer promised to pay us the balance; 'payable' = we promised the vendor
+    direction: varchar("direction", { length: 20 }).notNull(),
+    promisedDate: date("promised_date").notNull(),
+    amount: numeric("amount", { precision: 14, scale: 2 }),
+    note: text("note"),
+    status: varchar("status", { length: 20 }).notNull().default("open"),
+    previousPromiseId: integer("previous_promise_id").references((): AnyPgColumn => paymentPromises.id, { onDelete: "set null" }),
+    rescheduleReason: text("reschedule_reason"),
+    fulfilledAt: timestamp("fulfilled_at"),
+    companyId: integer("company_id").references(() => companies.id, { onDelete: "set null" }),
+    branchId: integer("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    createdBy: integer("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("promises_party_idx").on(t.partyId),
+    index("promises_date_idx").on(t.promisedDate),
+    index("promises_status_idx").on(t.status),
+    check("promises_dir_chk", sql`${t.direction} in ('receivable','payable')`),
+    check("promises_status_chk", sql`${t.status} in ('open','fulfilled','rescheduled','cancelled')`),
+  ],
 );
 
 /* ============ Stock ledger (RESTRICT on item_id) ============ */

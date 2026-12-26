@@ -7,6 +7,7 @@ import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
 import { stockMap } from "@/app/api/items/route";
 import { scopedWhere, type ScopedUser } from "@/lib/scope";
+import { settlementEffect, settlementAmount } from "@/lib/posting";
 
 export const dynamic = "force-dynamic";
 
@@ -29,9 +30,9 @@ export async function GET() {
   const purchMonth = await db.select({ t: sql<string>`coalesce(sum(${documents.grandTotal}),0)` }).from(documents)
     .where(and(dScope, sql`${documents.docType} = 'PINV' and ${documents.date} >= ${monthStart} and ${documents.status} != 'Cancelled'`));
   const recvMonth = await db.select({ t: sql<string>`coalesce(sum(${vouchers.totalCredit}),0)` }).from(vouchers)
-    .where(and(vScope, sql`(${vouchers.voucherType} = 'CRV' or ${vouchers.voucherType} = 'BRV') and ${vouchers.date} >= ${monthStart} and ${vouchers.status} != 'Cancelled'`));
+    .where(and(vScope, sql`(${vouchers.voucherType} = 'CRV' or ${vouchers.voucherType} = 'BRV') and ${vouchers.date} >= ${monthStart} and ${vouchers.status} != 'Cancelled' and (${vouchers.chequeStatus} is null or ${vouchers.chequeStatus} = 'cleared')`));
   const payMonth = await db.select({ t: sql<string>`coalesce(sum(${vouchers.totalDebit}),0)` }).from(vouchers)
-    .where(and(vScope, sql`(${vouchers.voucherType} = 'CPV' or ${vouchers.voucherType} = 'BPV') and ${vouchers.date} >= ${monthStart} and ${vouchers.status} != 'Cancelled'`));
+    .where(and(vScope, sql`(${vouchers.voucherType} = 'CPV' or ${vouchers.voucherType} = 'BPV') and ${vouchers.date} >= ${monthStart} and ${vouchers.status} != 'Cancelled' and (${vouchers.chequeStatus} is null or ${vouchers.chequeStatus} = 'cleared')`));
 
   const countItems = await db.select({ c: sql<number>`count(*)` }).from(items).where(iScope);
   const countCust = await db.select({ c: sql<number>`count(*)` }).from(parties).where(and(pScope, eq(parties.type, "customer")));
@@ -53,10 +54,11 @@ export async function GET() {
     if (d.docType === "PINV") openMap[d.partyId] = (openMap[d.partyId] ?? 0) + num(d.grandTotal);
     if (d.docType === "PRET") openMap[d.partyId] = (openMap[d.partyId] ?? 0) - num(d.grandTotal);
   }
+  const ptypeMap: Record<number, string> = {};
+  for (const p of allP) ptypeMap[p.id] = p.type;
   for (const v of allV) {
     if (!v.partyId) continue;
-    if (v.voucherType === "CRV" || v.voucherType === "BRV") openMap[v.partyId] = (openMap[v.partyId] ?? 0) - num(v.totalCredit);
-    if (v.voucherType === "CPV" || v.voucherType === "BPV") openMap[v.partyId] = (openMap[v.partyId] ?? 0) - num(v.totalDebit);
+    openMap[v.partyId] = (openMap[v.partyId] ?? 0) - settlementEffect(v, ptypeMap[v.partyId] ?? "") * settlementAmount(v);
   }
   for (const p of allP) {
     if (p.type === "customer") receivables += openMap[p.id] ?? 0;

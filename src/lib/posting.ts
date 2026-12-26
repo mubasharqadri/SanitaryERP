@@ -63,6 +63,53 @@ export async function nextVoucherNo(vType: string, dateStr: string, executor: Db
   return allocateNo("vouchers", prefix, dateStr, executor);
 }
 
+/* ---------- Party settlement rules (receipts, payments, refunds, cheques) ---------- */
+export type SettlementVoucher = {
+  voucherType: string;
+  flow?: string | null;
+  kind?: string | null;
+  chequeStatus?: string | null;
+  status?: string | null;
+  totalDebit?: string | number | null;
+  totalCredit?: string | number | null;
+};
+
+/** Money direction vs the party: 'in' = party pays us / vendor refunds us; 'out' = we pay party. */
+export function voucherFlow(v: SettlementVoucher): "in" | "out" | null {
+  if (v.flow === "in" || v.flow === "out") return v.flow;
+  if (v.voucherType === "CRV" || v.voucherType === "BRV") return "in";
+  if (v.voucherType === "CPV" || v.voucherType === "BPV") return "out";
+  return null;
+}
+
+/**
+ * A voucher counts toward party outstanding only when Posted and its cheque
+ * (if any) has cleared. Pending/bounced cheques stay visible in the ledger
+ * but never settle the balance (staff clear cheques via the Cheque Register).
+ */
+export function countsTowardSettlement(v: SettlementVoucher): boolean {
+  if (v.status === "Cancelled") return false;
+  if (v.chequeStatus === "pending" || v.chequeStatus === "bounced") return false;
+  return voucherFlow(v) !== null;
+}
+
+/** Settled amount of a receipt/payment voucher (credits for money-in, debits for money-out). */
+export function settlementAmount(v: SettlementVoucher): number {
+  return voucherFlow(v) === "out" ? num(v.totalDebit) : num(v.totalCredit);
+}
+
+/**
+ * +1 when the voucher reduces what the party owes / is owed (normal receipt or
+ * payment), -1 for refunds moving money the other way, 0 when not a settlement.
+ */
+export function settlementEffect(v: SettlementVoucher, partyType: string): number {
+  if (!countsTowardSettlement(v)) return 0;
+  const flowIn = voucherFlow(v) === "in";
+  if (partyType === "customer") return flowIn ? 1 : -1;
+  if (partyType === "vendor") return flowIn ? -1 : 1;
+  return 0;
+}
+
 export async function accountIdByCode(code: string, executor: DbExecutor = db): Promise<number | null> {
   const rows = await executor.select().from(accounts).where(eq(accounts.code, code)).limit(1);
   return rows[0]?.id ?? null;
