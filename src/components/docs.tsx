@@ -20,6 +20,7 @@ export type Doc = {
   transportCharges: string; laborCharges: string; grandTotal: string; paidAmount: string; paymentMode: string;
   status: string; validUntil: string | null; notes: string | null; documents: string | null;
   linkedInvoiceId: number | null;
+  biltyNo: string | null; biltyDate: string | null; driverName: string | null; driverPhone: string | null;
   walkinName: string | null; walkinContact: string | null; walkinPhone: string | null;
   walkinAddress: string | null; walkinCity: string | null;
   fbrStatus: string; fbrInvoiceNo: string | null; fbrUsin: string | null; fbrSyncedAt: string | null; fbrQr: string | null;
@@ -33,7 +34,7 @@ type DocLine = {
 };
 type PrintLine = { description?: string | null; qty: number; rate: number; amount: number; discountPct?: number; discountAmt?: number;
   salesTaxRate?: number | string; salesTax?: number; taxExempt?: boolean; aitAmount?: number; unit?: string; adjDirection?: string };
-type Party = { id: number; name: string; filerStatus: string; salesTaxRegistered: boolean; ntn: string | null; strn: string | null; cnic: string | null; contactPic?: string | null; city?: string | null; area?: string | null; phone?: string | null; mobile?: string | null; email?: string | null; province?: string | null };
+type Party = { id: number; name: string; filerStatus: string; salesTaxRegistered: boolean; ntn: string | null; strn: string | null; cnic: string | null; contactPerson?: string | null; contactPic?: string | null; city?: string | null; area?: string | null; phone?: string | null; mobile?: string | null; email?: string | null; province?: string | null };
 type TaxSettings = {
   salesTaxRate: string; enableSalesTax: boolean; furtherTaxRate: string; enableFurtherTax: boolean;
   aitGoodsFiler: string; aitGoodsLate: string; aitGoodsNon: string;
@@ -80,8 +81,9 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const [show, setShow] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
   const [view, setView] = useState<{ document: Doc; lines: DocLine[] } | null>(null);
+  const [viewKind, setViewKind] = useState<"doc" | "challan">("doc");
   const [syncing, setSyncing] = useState<number | null>(null);
-  const [h, setH] = useState({ partyId: "", warehouseId: "", salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "" });
+  const [h, setH] = useState({ partyId: "", warehouseId: "", salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "", biltyNo: "", biltyDate: "", driverName: "", driverPhone: "" });
   const [lines, setLines] = useState<DocLine[]>([]);
   const { msg, setMsg, toast } = useToast();
   const set = (k: string, v: string | number | boolean) => setH((x) => ({ ...x, [k]: v }));
@@ -134,9 +136,12 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const defaultCompany = (coData?.rows ?? []).find((c) => c.isDefault) ?? (coData?.rows ?? [])[0];
   const printCtx = usePrintContext();
 
+  const blankLine = (): DocLine => ({ itemId: null, description: "", qty: 1, unit: "PCS", rate: 0, discountPct: 0, returnCondition: "normal", itemType: "goods", taxExempt: isAdj, adjDirection: "in", aitSection: isAdj ? "none" : "" });
+  const addBlankLine = () => setLines((prev) => [...prev, blankLine()]);
+
   function resetForm() {
     setEditId(null);
-    setH({ partyId: "", warehouseId: (whData?.rows[0]?.id ? String(whData.rows[0].id) : ""), salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "" });
+    setH({ partyId: "", warehouseId: (whData?.rows[0]?.id ? String(whData.rows[0].id) : ""), salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "", biltyNo: "", biltyDate: "", driverName: "", driverPhone: "" });
     setLines([]);
     setShow(true);
   }
@@ -174,6 +179,10 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
         walkinPhone: res.document.walkinPhone ?? "",
         walkinAddress: res.document.walkinAddress ?? "",
         walkinCity: res.document.walkinCity ?? "",
+        biltyNo: res.document.biltyNo ?? "",
+        biltyDate: res.document.biltyDate ? String(res.document.biltyDate).slice(0, 10) : "",
+        driverName: res.document.driverName ?? "",
+        driverPhone: res.document.driverPhone ?? "",
       });
       setLines(res.lines.map((l) => ({
         ...l,
@@ -305,7 +314,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                 {showFbr && <td className="px-3 py-2"><FbrStatusBadge status={d.fbrStatus} />{d.fbrInvoiceNo && <div className="font-mono text-[10px] text-slate-500">{d.fbrInvoiceNo}</div>}</td>}
                 <td className="px-3 py-2"><Badge tone={d.status === "Cancelled" ? "red" : d.status === "Open" ? "amber" : "green"}>{d.status}</Badge></td>
                 <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
-                  <button className="text-xs font-semibold text-indigo-600 hover:underline" onClick={async () => setView(await api(`/api/documents?id=${d.id}`))}>👁 View</button>
+                  <button className="text-xs font-semibold text-indigo-600 hover:underline" onClick={async () => { setViewKind("doc"); setView(await api(`/api/documents?id=${d.id}`)); }}>👁 View</button>
                   {d.fbrStatus !== "synced" && d.status !== "Cancelled" && (
                     <button className="rounded-md border border-slate-300 px-1.5 py-0.5 text-xs font-bold text-slate-700 hover:bg-slate-100" onClick={() => triggerEdit(d)}>✏️ Edit</button>
                   )}
@@ -345,6 +354,15 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                     searchPlaceholder="Type name, NTN or CNIC…"
                     emptyText="No party matches your search"
                   />
+                  {party && (
+                    <div className="mt-0.5 truncate text-[11px] leading-4 text-slate-500" title={[party.contactPerson, (party.mobile || party.phone), [party.area, party.city].filter(Boolean).join(", ")].filter(Boolean).join("  ·  ")}>
+                      {[
+                        party.contactPerson ? `👤 ${party.contactPerson}` : null,
+                        (party.mobile || party.phone) ? `📞 ${party.mobile || party.phone}` : null,
+                        [party.area, party.city].filter(Boolean).join(", ") || null,
+                      ].filter(Boolean).join("  ·  ")}
+                    </div>
+                  )}
                 </div>
               )}
               {(docType === "SRET" || docType === "PRET") && (
@@ -396,6 +414,17 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
               </div>
             )}
 
+            {/* ---- Bilty / transport record ---- */}
+            {!isAdj && (
+              <div className="flex flex-wrap items-end gap-x-4 gap-y-1">
+                <span className="pb-1 text-[11px] font-bold text-slate-600">🚚 Bilty / Transport</span>
+                <div className="w-40"><span className={lblCls}>Bilty No</span><input className={fldCls} value={h.biltyNo} onChange={(e) => set("biltyNo", e.target.value)} placeholder="e.g. BL-12345" /></div>
+                <div className="w-36"><span className={lblCls}>Bilty Date</span><input type="date" className={fldCls} value={h.biltyDate} onChange={(e) => set("biltyDate", e.target.value)} /></div>
+                <div className="min-w-[160px] flex-1"><span className={lblCls}>Driver Name</span><input className={fldCls} value={h.driverName} onChange={(e) => set("driverName", e.target.value)} placeholder="Driver name" /></div>
+                <div className="w-44"><span className={lblCls}>Driver Phone</span><input className={fldCls} value={h.driverPhone} onChange={(e) => set("driverPhone", e.target.value)} placeholder="03xx-xxxxxxx" /></div>
+              </div>
+            )}
+
             {/* ---- Line items (scrolls inside; about 4 rows visible) ---- */}
             <div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pb-1">
@@ -411,12 +440,6 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                   <span className="text-[11px] font-semibold text-amber-700">No items in catalog — add items from the Items page first</span>
                 )}
                 {isAdj && <span className="text-[11px] text-slate-400">Stock In adds quantity, Stock Out reduces it</span>}
-                <button
-                  type="button"
-                  onClick={() => setLines([...lines, { itemId: null, description: "", qty: 1, unit: "PCS", rate: 0, discountPct: 0, returnCondition: "normal", itemType: "goods", taxExempt: isAdj, adjDirection: "in", aitSection: isAdj ? "none" : "" }])}
-                  className="ml-auto rounded-md border border-dashed border-indigo-300 px-2 py-1 text-[11px] font-bold text-indigo-600 hover:bg-indigo-50">
-                  + Add line
-                </button>
               </div>
               <div className="max-h-[150px] overflow-auto rounded-lg border border-slate-200 bg-white">
                 <table className="w-full min-w-[1180px] text-[13px]">
@@ -448,7 +471,14 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                       return (
                         <tr key={i} className="hover:bg-indigo-50/30">
                           <td className="px-1.5 py-0.5 text-center text-[11px] text-slate-400">{i + 1}</td>
-                          <td className="px-1 py-0.5">
+                          <td className="px-1 py-0.5" onKeyDown={(e) => {
+                            // Item left empty + Enter inside the picker search: jump
+                            // straight to the Discount % field below the grid.
+                            if (e.key === "Enter" && !l.itemId && (e.target as HTMLElement).tagName === "INPUT") {
+                              e.preventDefault();
+                              document.getElementById(isAdj ? "doc-notes" : "doc-discount-pct")?.focus();
+                            }
+                          }}>
                             <SearchSelect
                               variant="underline"
                               disabled={itemsLoading}
@@ -456,6 +486,8 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                               onChange={(v) => {
                                 const it = (itemData?.items ?? []).find((x) => String(x.id) === v);
                                 patch({ itemId: it ? it.id : null, description: it ? `${it.code} — ${it.name}` : l.description, rate: l.rate || (it ? Number(isPurchase || isAdj ? it.costPrice : it.salePrice) : 0) });
+                                // Completing the last row opens the next line automatically.
+                                if (it && i === lines.length - 1) setLines((prev) => [...prev, blankLine()]);
                               }}
                               options={itemOptions}
                               placeholder={itemsLoading ? "Loading items…" : "🔍 Search item…"}
@@ -535,8 +567,14 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                     })}
                   </tbody>
                 </table>
-                {lines.length === 0 && <div className="py-3 text-center text-xs text-slate-400">No lines yet — click “+ Add line”</div>}
+                {lines.length === 0 && <div className="py-3 text-center text-xs text-slate-400">No lines yet — click “+ Add line” below</div>}
               </div>
+              <button
+                type="button"
+                onClick={addBlankLine}
+                className="mt-1 w-full rounded-md border border-dashed border-indigo-300 py-1 text-[11px] font-bold text-indigo-600 hover:bg-indigo-50">
+                + Add line
+              </button>
             </div>
 
             {/* ---- Pakistan tax defaults (single compact strip; per-line taxes stay in the grid) ---- */}
@@ -569,7 +607,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
             <div className="flex flex-wrap items-end gap-x-4 gap-y-1">
               {!isAdj && (
                 <>
-                  <div className="w-24"><span className={lblCls}>Discount %</span><input type="number" className={fldCls} value={h.discountPct} onChange={(e) => set("discountPct", Number(e.target.value))} /></div>
+                  <div className="w-24"><span className={lblCls}>Discount %</span><input id="doc-discount-pct" type="number" className={fldCls} value={h.discountPct} onChange={(e) => set("discountPct", Number(e.target.value))} /></div>
                   <div className="w-32"><span className={lblCls}>Discount (lump-sum)</span><input type="number" className={fldCls} value={h.discountLumpsum} onChange={(e) => set("discountLumpsum", Number(e.target.value))} /></div>
                   <div className="w-32"><span className={lblCls}>Transport Charges</span><input type="number" className={fldCls} value={h.transportCharges} onChange={(e) => set("transportCharges", Number(e.target.value))} /></div>
                   <div className="w-32"><span className={lblCls}>Labor Charges</span><input type="number" className={fldCls} value={h.laborCharges} onChange={(e) => set("laborCharges", Number(e.target.value))} /></div>
@@ -585,7 +623,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
               )}
               <div className="min-w-[200px] flex-1">
                 <span className={lblCls}>{isAdj ? "Adjustment reason / Notes" : "Notes"}</span>
-                <input className={fldCls} value={h.notes} onChange={(e) => set("notes", e.target.value)} placeholder={isAdj ? "e.g. Physical count 26-12-2026, damaged stock write-off…" : ""} />
+                <input id="doc-notes" className={fldCls} value={h.notes} onChange={(e) => set("notes", e.target.value)} placeholder={isAdj ? "e.g. Physical count 26-12-2026, damaged stock write-off…" : ""} />
               </div>
             </div>
 
@@ -626,7 +664,15 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
             {FBR_TYPES.includes(view.document.docType) && view.document.fbrStatus !== "synced" && (
               <Btn small tone="success" onClick={() => syncFbr(view.document.id)}>📡 Sync to FBR</Btn>
             )}
+            {view.document.docType !== "ADJ" && (
+              <Btn small tone={viewKind === "challan" ? "amber" : "ghost"} onClick={() => setViewKind(viewKind === "challan" ? "doc" : "challan")}>
+                {viewKind === "challan" ? "🧾 Invoice" : "🚚 Delivery Challan"}
+              </Btn>
+            )}
           </div>
+          {viewKind === "challan" && view.document.docType !== "ADJ" ? (
+            <ChallanPrint view={view} partyName={partyName(view.document.partyId)} ctx={printCtx} />
+          ) : (
           <DocumentPrint
             view={view}
             docTitle={DOC_PRINT_TITLE[view.document.docType] ?? title.toUpperCase()}
@@ -635,6 +681,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
             salesmanName={smData?.rows.find((x) => String(x.id) === String(view.document.salesmanId ?? ""))?.name ?? ""}
             ctx={printCtx}
           />
+          )}
 
 
           {/* Render attached files for commercial documents */}
@@ -658,6 +705,123 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
         </Modal>
       )}
       {toast}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------
+   Delivery Challan print: items + qty + unit only (no prices/taxes),
+   so the godown can dispatch goods exactly as listed. Carries the
+   bilty/driver record when present.
+------------------------------------------------------------------- */
+function ChallanPrint({
+  view, partyName, ctx,
+}: {
+  view: { document: Doc; lines: DocLine[] };
+  partyName: string;
+  ctx: PrintContext;
+}) {
+  const d = view.document;
+  const lines = view.lines;
+  const docDate = new Date(d.date);
+  const dateStr = `${String(docDate.getDate()).padStart(2, "0")}-${String(docDate.getMonth() + 1).padStart(2, "0")}-${docDate.getFullYear()}`;
+  const b = "border border-slate-900";
+  const cell = `${b} px-1.5 py-1 align-top`;
+  const cust = isWalkinDoc(d);
+  const totQty = lines.reduce((a, l) => a + Number(l.qty || 0), 0);
+  const dispName = cust ? (d.walkinName || "WALK-IN CUSTOMER") : partyName;
+  const dispAddr = cust
+    ? [d.walkinAddress, d.walkinCity].filter(Boolean).join(", ")
+    : "";
+
+  return (
+    <div className="print-area mx-auto w-full max-w-[1050px] bg-white p-5 font-sans text-slate-900">
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex items-start gap-3">
+          {ctx.letterhead?.headerImage ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={ctx.letterhead.headerImage} alt="" className="h-16 w-16 rounded object-contain" />
+          ) : (
+            <div className="grid h-16 w-16 place-items-center rounded-lg border-2 border-slate-900 text-xl font-black">AE</div>
+          )}
+          <div>
+            <h1 className="text-2xl font-extrabold italic tracking-tight">{ctx.companyName}</h1>
+            {ctx.branchName && (
+              <div className="mt-0.5 inline-block bg-slate-900 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                {ctx.branchName}{ctx.isHeadOffice ? " (Head Office)" : ""}
+              </div>
+            )}
+            {ctx.address && <div className="mt-0.5 text-[11px] leading-snug">{ctx.address}</div>}
+            <div className="text-[11px] leading-snug">
+              {[ctx.phone, ctx.email].filter(Boolean).join("  ·  ")}
+            </div>
+            <div className="text-[11px] font-semibold leading-snug">
+              {[ctx.ntn ? `NTN: ${ctx.ntn}` : null, ctx.strn ? `STRN: ${ctx.strn}` : null].filter(Boolean).join("   ")}
+            </div>
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[10px] text-slate-500">Page 1 of 1</div>
+          <div className="mt-6 border-2 border-slate-900 px-5 py-1 text-lg font-black tracking-wide">DELIVERY CHALLAN</div>
+        </div>
+      </div>
+
+      <div className="mt-3 grid gap-3 md:grid-cols-[1fr_240px]">
+        <div className={`${b} p-2 text-[12px]`}>
+          <div className="flex gap-2"><span className="w-24 font-bold">Party</span><span>:</span><b className="uppercase">{dispName}</b></div>
+          {(cust ? dispAddr : "") && <div className="flex gap-2"><span className="w-24">Address</span><span>:</span><span>{dispAddr}</span></div>}
+          {(d.biltyNo || d.biltyDate || d.driverName || d.driverPhone) && (
+            <div className="flex flex-wrap gap-x-4">
+              {d.biltyNo && <span><b>Bilty #</b> {d.biltyNo}</span>}
+              {d.biltyDate && <span><b>Bilty Date</b> {String(d.biltyDate).slice(0, 10)}</span>}
+              {d.driverName && <span><b>Driver</b> {d.driverName}</span>}
+              {d.driverPhone && <span><b>Driver Phone</b> {d.driverPhone}</span>}
+            </div>
+          )}
+          {d.notes && <div className="flex gap-2"><span className="w-24">Notes</span><span>:</span><span>{d.notes}</span></div>}
+        </div>
+        <div className={`${b} p-2 text-[12px]`}>
+          {[["Challan #", d.docNo], ["Date", dateStr], ["Ref Invoice", d.docNo]].map(([k, v], i) => (
+            <div key={k} className={`flex items-center justify-between gap-2 ${i ? "mt-1" : ""}`}>
+              <span className="font-bold">{k}</span>
+              <span className="min-w-[110px] border-b border-slate-900 px-1 text-center font-mono">{v || " "}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* ---- Challan lines: item, qty and unit only ---- */}
+      <table className="mt-3 w-full border-collapse text-[12px]">
+        <thead>
+          <tr className="bg-slate-100 text-center">
+            <th className={`${cell} w-[40px]`}>Sr</th>
+            <th className={`${cell} text-left`}>Particulars</th>
+            <th className={`${cell} w-[90px] text-right`}>Qty</th>
+            <th className={`${cell} w-[70px]`}>Unit</th>
+          </tr>
+        </thead>
+        <tbody>
+          {lines.map((l, i) => (
+            <tr key={i}>
+              <td className={`${cell} text-center`}>{i + 1}</td>
+              <td className={cell}><div className="font-semibold uppercase">{l.description || "—"}</div></td>
+              <td className={`${cell} text-right font-semibold`}>{l.qty}</td>
+              <td className={`${cell} text-center`}>{l.unit || "—"}</td>
+            </tr>
+          ))}
+          <tr className="bg-slate-50 font-bold">
+            <td className={cell} colSpan={2}>Total Qty :</td>
+            <td className={`${cell} text-right`}>{Math.round(totQty * 100) / 100}</td>
+            <td className={cell} />
+          </tr>
+        </tbody>
+      </table>
+
+      <div className="mt-12 flex items-end justify-between gap-6 text-[11px]">
+        <div className="w-44 border-t border-slate-900 pt-1 text-center">Prepared By</div>
+        <div className="w-44 border-t border-slate-900 pt-1 text-center">Driver Signature</div>
+        <div className="w-44 border-t border-slate-900 pt-1 text-center">Received By (Godown)</div>
+      </div>
     </div>
   );
 }
@@ -706,7 +870,7 @@ function DocumentPrint({
   const cust = isWalkinDoc(d);
 
   return (
-    <div className="mx-auto w-full max-w-[1050px] bg-white p-5 font-sans text-slate-900">
+    <div className="print-area mx-auto w-full max-w-[1050px] bg-white p-5 font-sans text-slate-900">
       {/* ---- Letterhead: brand mark + company + branch + address, title at right ---- */}
       <div className="flex items-start justify-between gap-4">
         <div className="flex items-start gap-3">
@@ -749,16 +913,16 @@ function DocumentPrint({
           <div className="mt-1 border-t border-dashed border-slate-400 pt-1">
             <div className="flex gap-2"><span className="w-20 font-bold">Send Info</span>
               <span className="flex-1 grid grid-cols-2 gap-x-4">
-                <span className="border-b border-dotted border-slate-500">Veh No. :</span><span className="border-b border-dotted border-slate-500">Driver :</span>
-                <span className="col-span-2 border-b border-dotted border-slate-500">Other Info :</span>
-                <span className="col-span-2">Mobile : {d.walkinPhone || " "}</span>
+                <span className="border-b border-dotted border-slate-500">Veh No. :</span><span className="border-b border-dotted border-slate-500">Driver : {d.driverName || ""}</span>
+                <span className="col-span-2 border-b border-dotted border-slate-500">Other Info : {d.biltyNo ? `Bilty ${d.biltyNo}` : ""}</span>
+                <span className="col-span-2">Mobile : {d.walkinPhone || d.driverPhone || " "}</span>
               </span>
             </div>
           </div>
           <div className="mt-1 text-[11px]">Payment : <b className="uppercase">{d.paymentMode}</b>{Number(d.paidAmount) > 0 && <> · Paid: <b>{money(d.paidAmount)}</b></>}</div>
         </div>
         <div className={`${b} p-2 text-[12px]`}>
-          {[["Invoice #", d.docNo], ["Date", dateStr], ["Order #", ""], ["PO #", ""], ["BO #", ""]].map(([k, v], i) => (
+          {[["Invoice #", d.docNo], ["Date", dateStr], ...(d.biltyNo ? [["Bilty #", d.biltyNo]] : []), ...(d.biltyDate ? [["Bilty Date", String(d.biltyDate).slice(0, 10)]] : []), ["Order #", ""], ["PO #", ""], ["BO #", ""]].map(([k, v], i) => (
             <div key={k} className={`flex items-center justify-between gap-2 ${i ? "mt-1" : ""}`}>
               <span className="font-bold">{k}</span>
               <span className="min-w-[110px] border-b border-slate-900 px-1 text-center font-mono">{v || " "}</span>

@@ -37,3 +37,6 @@
   transition: transform 0.28s ease-in-out, background-color 0.15s;
 }
 .erp-nav-link { transition: background-color 0.15s, color 0.15s, padding 0.2s; }
+@media print {
+  .thermal-receipt { width: 80mm !important; }
+}

@@ -1,6 +1,6 @@
 "use client";
 import { useMemo, useRef, useState } from "react";
-import { api, useApi, PageHead, Btn, inputCls, money, Badge, Modal, FbrStatusBadge, useToast } from "@/components/erp";
+import { api, useApi, PageHead, Btn, inputCls, money, Badge, Modal, FbrStatusBadge, useToast, usePrintContext } from "@/components/erp";
 
 type Item = { id: number; code: string; barcode: string | null; name: string; category: string; salePrice: string; unit: string; stock: number };
 type CartLine = { item: Item; qty: number };
@@ -12,15 +12,17 @@ export default function PosPage() {
   const { data, reload } = useApi<{ items: Item[] }>("/api/items");
   const { data: partyData } = useApi<{ parties: Party[] }>("/api/parties?type=customer");
   const { data: taxData } = useApi<{ settings: { salesTaxRate: string; enableSalesTax: boolean; furtherTaxRate: string; enableFurtherTax: boolean } }>("/api/tax");
+  const printCtx = usePrintContext();
   const [cart, setCart] = useState<CartLine[]>([]);
   const [cat, setCat] = useState("");
   const [barcode, setBarcode] = useState("");
   const [payMode, setPayMode] = useState("cash");
+  const [tendered, setTendered] = useState("");
   const [partyId, setPartyId] = useState("");
   const [taxOn, setTaxOn] = useState(true);
   const [receipt, setReceipt] = useState<{
     docId: number; docNo: string; lines: CartLine[]; subtotal: number; salesTax: number; furtherTax: number;
-    total: number; mode: string; fbrStatus: string; fbrInvoiceNo: string | null; fbrUsin: string | null; fbrQr: string | null;
+    total: number; mode: string; tendered?: number; change?: number; fbrStatus: string; fbrInvoiceNo: string | null; fbrUsin: string | null; fbrQr: string | null;
   } | null>(null);
   const [syncing, setSyncing] = useState(false);
   const { msg, setMsg, toast } = useToast();
@@ -43,6 +45,10 @@ export default function PosPage() {
   const ftRate = ftOn ? Number(tax?.furtherTaxRate ?? 4) : 0;
   const furtherTax = Math.round((((subtotal + salesTax) * ftRate) / 100) * 100) / 100;
   const total = Math.round((subtotal + salesTax + furtherTax) * 100) / 100;
+  // Cash tendered at the counter: blank means exact amount. Change/balance is automatic.
+  const tenderedNum = payMode === "credit" ? 0 : (tendered === "" ? total : Number(tendered) || 0);
+  const changeDue = Math.round((tenderedNum - total) * 100) / 100;
+  const paidAmount = payMode === "credit" ? 0 : Math.min(tenderedNum, total);
 
   function addItem(it: Item, qty = 1) {
     if (it.stock <= 0) { setMsg(`!${it.code} is out of stock`); return; }
@@ -56,7 +62,8 @@ export default function PosPage() {
   function scan() {
     const code = barcode.trim().toLowerCase();
     if (!code) return;
-    const it = (data?.items ?? []).find((i) => i.barcode?.toLowerCase() === code || i.code.toLowerCase() === code);
+    const it = (data?.items ?? []).find((i) => i.barcode?.toLowerCase() === code || i.code.toLowerCase() === code)
+      ?? (data?.items ?? []).find((i) => i.name.toLowerCase().includes(code));
     if (it) { addItem(it); setBarcode(""); }
     else setMsg("!No item found for: " + barcode);
     scanRef.current?.focus();
@@ -70,7 +77,7 @@ export default function PosPage() {
         body: JSON.stringify({
           header: {
             docType: "POS", partyId: partyId || null, date: new Date().toISOString().slice(0, 10),
-            paidAmount: payMode === "credit" ? 0 : total, paymentMode: payMode,
+            paidAmount, paymentMode: payMode,
             taxExempt: !taxOn, chargeFurtherTax: !!partyId, aitSection: "none",
           },
           lines: cart.map((l) => ({ itemId: l.item.id, qty: l.qty, rate: Number(l.item.salePrice) })),
@@ -80,10 +87,10 @@ export default function PosPage() {
       setReceipt({
         docId: d.id, docNo: d.docNo, lines: [...cart],
         subtotal: Number(d.subtotal), salesTax: Number(d.salesTax), furtherTax: Number(d.furtherTax),
-        total: Number(d.grandTotal), mode: payMode,
+        total: Number(d.grandTotal), mode: payMode, tendered: tenderedNum, change: changeDue,
         fbrStatus: d.fbrStatus, fbrInvoiceNo: d.fbrInvoiceNo, fbrUsin: d.fbrUsin, fbrQr: d.fbrQr,
       });
-      setCart([]); reload();
+      setCart([]); setTendered(""); reload();
       if (res.fbr && !res.fbr.ok) setMsg("!FBR auto-sync failed: " + (res.fbr.errors ?? []).join("; "));
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Checkout failed")); }
   }
@@ -108,7 +115,7 @@ export default function PosPage() {
           <div className="mb-3 flex gap-2">
             <input ref={scanRef} value={barcode} onChange={(e) => setBarcode(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && scan()}
-              placeholder="🔍 barcode / code + Enter" className={`${inputCls} max-w-sm border-2`} autoFocus />
+              placeholder="🔍 Scan barcode / type code or name + Enter" className={`${inputCls} max-w-sm border-2`} autoFocus />
             <Btn onClick={scan}>Add</Btn>
           </div>
           <div className="mb-3 flex flex-wrap gap-2">
@@ -167,6 +174,24 @@ export default function PosPage() {
                 <button key={m} onClick={() => setPayMode(m)} className={`rounded-lg px-2 py-1.5 text-xs font-bold capitalize ${payMode === m ? "bg-indigo-600 text-white" : "bg-slate-100"}`}>{m}</button>
               ))}
             </div>
+            {payMode !== "credit" && (
+              <div className="mt-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500">Cash Received</span>
+                  <input type="number" min={0} value={tendered} onChange={(e) => setTendered(e.target.value)}
+                    placeholder={String(Math.round(total))} className="w-32 rounded-lg border border-slate-300 px-2 py-1.5 text-right font-bold outline-none focus:border-indigo-500" />
+                </div>
+                {tendered !== "" && total > 0 && (
+                  changeDue > 0 ? (
+                    <div className="mt-1 flex justify-between font-bold text-emerald-700"><span>Change to return</span><span>Rs {money(changeDue)}</span></div>
+                  ) : changeDue < 0 ? (
+                    <div className="mt-1 flex justify-between font-bold text-rose-600"><span>Balance due</span><span>Rs {money(-changeDue)}</span></div>
+                  ) : (
+                    <div className="mt-1 text-right font-bold text-emerald-700">Exact amount ✓</div>
+                  )
+                )}
+              </div>
+            )}
             <Btn tone="success" onClick={checkout} disabled={!cart.length}>
               <span className="block w-full py-1 text-base">✅ Charge Rs {money(total)}</span>
             </Btn>
@@ -180,9 +205,10 @@ export default function PosPage() {
             {receipt.fbrStatus !== "synced" && <Btn small tone="success" onClick={syncReceipt} disabled={syncing}>{syncing ? "Syncing…" : "📡 Sync to FBR"}</Btn>}
           </div>
           <div className="print-area mx-auto thermal-receipt rounded border bg-white p-4 text-[13px]">
-            <div className="text-center font-bold">AL-NOOR SANITARY &amp; TILES</div>
-            <div className="text-center text-xs">G.T. Road, Gujranwala · 055-1234567</div>
-            <div className="text-center text-xs">NTN: 1234567-8 · STRN: 3277876123456</div>
+            <div className="text-center font-bold">{printCtx.companyName}</div>
+            {printCtx.branchName && <div className="text-center text-xs">{printCtx.branchName}</div>}
+            {printCtx.address && <div className="text-center text-xs">{printCtx.address}</div>}
+            <div className="text-center text-xs">{[printCtx.phone, printCtx.ntn ? `NTN: ${printCtx.ntn}` : null, printCtx.strn ? `STRN: ${printCtx.strn}` : null].filter(Boolean).join(" · ")}</div>
             <div className="my-2 border-t border-dashed" />
             <div>Bill: <b>{receipt.docNo}</b></div>
             <div>Date: {new Date().toLocaleString()} · {receipt.mode}</div>
@@ -195,6 +221,13 @@ export default function PosPage() {
             <div className="flex justify-between"><span>Sales Tax</span><span>{money(receipt.salesTax)}</span></div>
             {receipt.furtherTax > 0 && <div className="flex justify-between"><span>Further Tax</span><span>{money(receipt.furtherTax)}</span></div>}
             <div className="flex justify-between text-base font-bold"><span>TOTAL</span><span>Rs {money(receipt.total)}</span></div>
+            {receipt.mode !== "credit" && (receipt.tendered ?? 0) > 0 && (
+              <>
+                <div className="flex justify-between"><span>Cash Received</span><span>{money(receipt.tendered ?? 0)}</span></div>
+                {(receipt.change ?? 0) > 0 && <div className="flex justify-between font-bold"><span>Change</span><span>{money(receipt.change ?? 0)}</span></div>}
+                {(receipt.change ?? 0) < 0 && <div className="flex justify-between font-bold"><span>Balance Due</span><span>{money(-(receipt.change ?? 0))}</span></div>}
+              </>
+            )}
             {receipt.fbrInvoiceNo && (
               <>
                 <div className="my-2 border-t border-dashed" />
