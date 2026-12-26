@@ -238,6 +238,11 @@ export async function postFinancialVoucher(opts: {
   furtherTax?: number; aitAmount?: number;
   createdBy: number | null; companyId: number | null; branchId?: number | null; currencyId: number | null;
 }, executor: DbExecutor = db) {
+  // Quotations and orders are non-financial: no stock movement and no
+  // voucher is ever posted for them. (Previously they fell through to the
+  // "Unsupported financial document type" throw below, which rolled back
+  // the whole save transaction and surfaced as a generic HTTP 500.)
+  if (opts.docType === "QUOT" || opts.docType === "SO" || opts.docType === "PO") return;
   return executor.transaction(async (tx) => {
     const { docId, docType, docNo, date, partyId, grandTotal, createdBy, companyId, currencyId } = opts;
     const branchId = opts.branchId ?? null;

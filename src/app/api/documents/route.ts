@@ -17,6 +17,19 @@ const STOCK_DIR: Record<string, "in" | "out" | "none"> = {
 const SALES_SIDE = ["QUOT", "SO", "SINV", "POS", "SRET"];
 const FBR_TYPES = ["SINV", "POS", "SRET"];
 
+/** Turn a failed save transaction into a JSON error the UI can display.
+ *  Without this, Next returns an HTML 500 page and the client can only
+ *  show the generic "Request failed (500)". Business-rule throws from
+ *  posting (missing system accounts, unsupported types, ...) are
+ *  client-actionable, so they map to 400; anything else stays 500 but
+ *  still as JSON with the real message. */
+function documentSaveError(e: unknown) {
+  const msg = e instanceof Error ? e.message : "Save failed";
+  console.error("documents save failed:", e);
+  const status = /missing required|unsupported|not supported|does not exist|invalid|required|duplicate|violates/i.test(msg) ? 400 : 500;
+  return NextResponse.json({ error: msg }, { status });
+}
+
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
@@ -60,7 +73,9 @@ export async function POST(req: Request) {
     const writeScope = await resolveWriteScope(user as ScopedUser, src[0].companyId, src[0].branchId);
     const srcLines = await db.select().from(documentLines).where(eq(documentLines.documentId, srcId));
     const date = todayISO();
-    const newDoc = await db.transaction(async (tx) => {
+    let newDoc: typeof documents.$inferSelect;
+    try {
+      newDoc = await db.transaction(async (tx) => {
       const docNo = await nextDocNo(target, date, tx);
       const dRows = await tx.insert(documents).values({
         docType: target, docNo, date,
@@ -99,7 +114,10 @@ export async function POST(req: Request) {
       await tx.update(documents).set({ status: "Invoiced" }).where(eq(documents.id, srcId));
       await audit(user.id, user.username, "create", "documents", String(createdDoc.id), { convertedFrom: srcId, target }, tx);
       return createdDoc;
-    });
+      });
+    } catch (e) {
+      return documentSaveError(e);
+    }
     return NextResponse.json({ document: newDoc });
   }
 
@@ -112,14 +130,18 @@ export async function POST(req: Request) {
     if (sVal === "Cancelled" && docRows[0].fbrStatus === "synced") {
       return NextResponse.json({ error: "Synced FBR invoices cannot be cancelled. Issue a Sales Return instead." }, { status: 400 });
     }
-    await db.transaction(async (tx) => {
+    try {
+      await db.transaction(async (tx) => {
       if (sVal === "Cancelled") {
         await tx.delete(stockLedger).where(eq(stockLedger.documentId, docId));
         await tx.update(vouchers).set({ status: "Cancelled", narration: sql`concat('CANCELLED - ', narration)` }).where(eq(vouchers.documentId, docId));
       }
       await tx.update(documents).set({ status: sVal }).where(and(eq(documents.id, docId), statusScope));
       await audit(user.id, user.username, "update-status", "documents", String(docId), { status: sVal }, tx);
-    });
+      });
+    } catch (e) {
+      return documentSaveError(e);
+    }
     return NextResponse.json({ ok: true });
   }
 
@@ -199,7 +221,9 @@ export async function POST(req: Request) {
   const aitSection = (lines.some((l) => l.aitSection !== "none") ? (lines.find((l) => l.aitSection !== "none")!.aitSection) : "none") as AitSection;
   const aitRate = first.subtotal ? round2((aitAmount / first.subtotal) * 100) : 0;
 
-  const doc = await db.transaction(async (tx) => {
+  let doc: typeof documents.$inferSelect;
+  try {
+    doc = await db.transaction(async (tx) => {
     const docNo = await nextDocNo(docType, date, tx);
     const dRows = await tx.insert(documents).values({
       docType, docNo, date,
@@ -260,7 +284,10 @@ export async function POST(req: Request) {
     }, tx);
     await audit(user.id, user.username, "create", "documents", String(createdDoc.id), { docType, docNo, grandTotal, salesTax, furtherTax, ait: aitAmount }, tx);
     return createdDoc;
-  });
+    });
+  } catch (e) {
+    return documentSaveError(e);
+  }
 
   // Auto-sync to FBR
   let fbrResult: unknown = null;
@@ -375,7 +402,8 @@ export async function PUT(req: Request) {
   const aitSection = (lines.some((l) => l.aitSection !== "none") ? (lines.find((l) => l.aitSection !== "none")!.aitSection) : "none") as AitSection;
   const aitRate = first.subtotal ? round2((aitAmount / first.subtotal) * 100) : 0;
 
-  await db.transaction(async (tx) => {
+  try {
+    await db.transaction(async (tx) => {
     // Revert/Delete old lines, stock ledger & vouchers
     await tx.delete(stockLedger).where(eq(stockLedger.documentId, id));
     const oldVchs = await tx.select().from(vouchers).where(eq(vouchers.documentId, id));
@@ -450,7 +478,10 @@ export async function PUT(req: Request) {
     }, tx);
 
     await audit(user.id, user.username, "update", "documents", String(id), { docNo: oldDoc.docNo }, tx);
-  });
+    });
+  } catch (e) {
+    return documentSaveError(e);
+  }
   return NextResponse.json({ ok: true, grandTotal });
 }
 
@@ -465,9 +496,13 @@ export async function DELETE(req: Request) {
   if (rows[0]?.fbrStatus === "synced") {
     return NextResponse.json({ error: "FBR-synced invoice cannot be deleted (fiscal record). Issue a Sales Return (credit note) instead." }, { status: 400 });
   }
-  await db.transaction(async (tx) => {
+  try {
+    await db.transaction(async (tx) => {
     await deleteDocumentCascade(id, tx);
     await audit(user.id, user.username, "delete", "documents", String(id), {}, tx);
-  });
+    });
+  } catch (e) {
+    return documentSaveError(e);
+  }
   return NextResponse.json({ ok: true });
 }
