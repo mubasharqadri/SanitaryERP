@@ -6,12 +6,12 @@ export type Party = {
   id: number; type: string; name: string; cnic: string | null; ntn: string | null; strn: string | null;
   phone: string | null; mobile: string | null; email: string | null; area: string | null; city: string | null;
   province: string | null; filerStatus: string; salesTaxRegistered: boolean;
-  contactPic: string | null; documents: string | null;
+  contactPerson?: string | null; contactPic: string | null; documents: string | null;
   openingBalance: string; creditLimit: string; salesmanId: number | null; active: boolean;
   outstanding: number; invoiced: number; returned: number; settled: number; siteCount: number;
 };
 
-const EMPTY = { name: "", cnic: "", ntn: "", strn: "", phone: "", mobile: "", email: "", area: "", city: "", province: "Punjab", filerStatus: "filer", salesTaxRegistered: false, contactPic: "", documents: "", openingBalance: 0, creditLimit: 0, salesmanId: "", active: true };
+const EMPTY = { name: "", cnic: "", ntn: "", strn: "", phone: "", mobile: "", contactPerson: "", email: "", area: "", city: "", province: "Punjab", filerStatus: "filer", salesTaxRegistered: false, contactPic: "", documents: "", openingBalance: 0, creditLimit: 0, salesmanId: "", active: true };
 const PROVINCES = ["Punjab", "Sindh", "KPK", "Balochistan", "ICT", "Gilgit-Baltistan", "AJK", "Other"];
 
 const okNTN = (v: string) => !v || /^\d{7}-\d$/.test(v.trim());
@@ -63,7 +63,7 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
       name: p.name, cnic: p.cnic ?? "", ntn: p.ntn ?? "", strn: p.strn ?? "", phone: p.phone ?? "",
       mobile: p.mobile ?? "", email: p.email ?? "", area: p.area ?? "", city: p.city ?? "",
       province: p.province ?? "Punjab", filerStatus: p.filerStatus ?? "filer", salesTaxRegistered: !!p.salesTaxRegistered,
-      contactPic: p.contactPic ?? "", documents: p.documents ?? "",
+      contactPerson: p.contactPerson ?? "", contactPic: p.contactPic ?? "", documents: p.documents ?? "",
       openingBalance: Number(p.openingBalance), creditLimit: Number(p.creditLimit),
       salesmanId: p.salesmanId ? String(p.salesmanId) : "", active: p.active,
     };
@@ -118,6 +118,7 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
               <Field label="Email"><input className={inputCls} value={String(form.email)} onChange={(e) => set("email", e.target.value)} /></Field>
               <Field label="Phone"><input className={inputCls} value={String(form.phone)} onChange={(e) => set("phone", e.target.value)} /></Field>
               <Field label="Mobile"><input className={inputCls} value={String(form.mobile)} onChange={(e) => set("mobile", e.target.value)} /></Field>
+              <Field label="Contact Person"><input className={inputCls} value={String(form.contactPerson ?? "")} onChange={(e) => set("contactPerson", e.target.value)} placeholder="e.g. Ahmed Raza" /></Field>
               <Field label="Area"><input className={inputCls} value={String(form.area)} onChange={(e) => set("area", e.target.value)} /></Field>
               <Field label="City"><input className={inputCls} value={String(form.city)} onChange={(e) => set("city", e.target.value)} /></Field>
               <Field label="Province"><select className={inputCls} value={String(form.province)} onChange={(e) => set("province", e.target.value)}>

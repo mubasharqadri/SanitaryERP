@@ -217,6 +217,7 @@ export const parties = pgTable(
     strn: varchar("strn", { length: 40 }),
     phone: varchar("phone", { length: 40 }),
     mobile: varchar("mobile", { length: 40 }),
+    contactPerson: varchar("contact_person", { length: 120 }),
     email: varchar("email", { length: 120 }),
     area: varchar("area", { length: 120 }),
     city: varchar("city", { length: 80 }),
@@ -388,6 +389,12 @@ export const documents = pgTable(
     }),
     notes: text("notes"),
     documents: text("documents"),
+    // Transport record (bilty / lorry receipt): which vehicle document carried
+    // the goods, on what date, and which driver — for dispatch/receipt history.
+    biltyNo: varchar("bilty_no", { length: 60 }),
+    biltyDate: date("bilty_date"),
+    driverName: varchar("driver_name", { length: 120 }),
+    driverPhone: varchar("driver_phone", { length: 40 }),
     // Captured at invoice level when selling to an unregistered walk-in buyer
     walkinName: varchar("walkin_name", { length: 160 }),
     walkinContact: varchar("walkin_contact", { length: 120 }),
