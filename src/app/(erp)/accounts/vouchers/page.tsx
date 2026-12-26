@@ -8,6 +8,14 @@ type VL = { accountId: number; debit: number; credit: number; narration: string;
 
 const TYPES = ["JV", "BRV", "BPV", "CRV", "CPV", "ADJ"];
 const TYPE_LABEL: Record<string, string> = { JV: "📓 Journal", BRV: "🏦 Bank Receipt", BPV: "🏦 Bank Payment", CRV: "💵 Cash Receipt", CPV: "💸 Cash Payment", ADJ: "🔧 Adjustment" };
+const TYPE_DESC: Record<string, string> = {
+  JV: "عام جرنل انٹری — کسی بھی account کی posting",
+  BRV: "Bank Receipt — bank میں رقم وصولی",
+  BPV: "Bank Payment — bank سے ادائیگی",
+  CRV: "Cash Receipt — نقد وصولی",
+  CPV: "Cash Payment — نقد ادائیگی",
+  ADJ: "Adjustment — کسی بھی account کی درست کاری",
+};
 const TYPE_TITLE: Record<string, string> = { JV: "Journal Voucher", BRV: "Bank Receipt Voucher", BPV: "Bank Payment Voucher", CRV: "Cash Receipt Voucher", CPV: "Cash Payment Voucher", ADJ: "Adjustment Voucher", SINV: "Sales Invoice Voucher", PINV: "Purchase Invoice Voucher", POS: "Cash Sales Voucher", QUOT: "Quotation", SO: "Sales Order", PO: "Purchase Order" };
 
 export default function VouchersPage() {
@@ -35,17 +43,31 @@ export default function VouchersPage() {
   const accCode = (id: number | null) => accRow(id)?.code ?? "—";
   const accTitle = (id: number | null) => accRow(id)?.name ?? "—";
   const partyName = (id: number | null) => { const p = (partyData?.parties ?? []).find((x) => x.id === id); return p ? `${p.name}` : "—"; };
+  const lineCls = "w-full border-b border-slate-300 bg-transparent px-1 py-1 text-[13px] outline-none transition focus:border-indigo-500";
   const td = lines.reduce((a, l) => a + l.debit, 0);
   const tc = lines.reduce((a, l) => a + l.credit, 0);
 
-  function resetForm() {
+  const blankVL = (): VL => ({ accountId: 0, debit: 0, credit: 0, narration: "", partyId: null, analyticalDistribution: "", chequeNo: "", chequeDate: "" });
+  function resetForm(type = "JV") {
     setEditId(null); setEditingAuto(false);
-    setH({ voucherType: "JV", date: new Date().toISOString().slice(0, 10), narration: "", partyId: "", documents: "" });
-    setLines([
-      { accountId: 0, debit: 0, credit: 0, narration: "", partyId: null, analyticalDistribution: "", chequeNo: "", chequeDate: "" },
-      { accountId: 0, debit: 0, credit: 0, narration: "", partyId: null, analyticalDistribution: "", chequeNo: "", chequeDate: "" }
-    ]);
+    setH({ voucherType: type, date: new Date().toISOString().slice(0, 10), narration: "", partyId: "", documents: "" });
+    setLines([blankVL(), blankVL()]);
     setShow(true);
+  }
+  /** Update a line; completing the LAST line's account auto-appends a fresh blank line. */
+  function touchLine(i: number, patch: Partial<VL>) {
+    setLines((prev) => {
+      const next = prev.map((x, xi) => xi === i ? { ...x, ...patch } : x);
+      if (i === next.length - 1 && next[next.length - 1].accountId) next.push(blankVL());
+      return next;
+    });
+  }
+  async function navVoucher(dir: 1 | -1) {
+    if (!view) return;
+    const idx = list.findIndex((v) => v.id === view.voucher.id);
+    const t = list[idx + dir];
+    if (!t) return setMsg(dir < 0 ? "!یہ پہلا voucher ہے" : "!یہ آخری voucher ہے");
+    try { setView(await api(`/api/vouchers?id=${t.id}`)); } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Navigation failed")); }
   }
 
   async function triggerEdit(v: V) {
@@ -84,16 +106,35 @@ export default function VouchersPage() {
   }
 
   async function save() {
-    if (Math.abs(td - tc) > 0.01) return setMsg(`!Not balanced: Dr ${td} ≠ Cr ${tc}`);
-    if (lines.some((l) => !l.accountId)) return setMsg("!Select account on every line");
+    // Blank lines (nothing entered) are dropped automatically — the voucher must still balance.
+    const usable = lines.filter((l) => l.accountId || l.debit > 0 || l.credit > 0 || (l.narration ?? "").trim() || (l.chequeNo ?? "").trim() || (l.analyticalDistribution ?? "").trim() || l.partyId);
+    const skipped = lines.length - usable.length;
+    if (usable.length < 2) return setMsg("!کم از کم 2 لائنز درکار ہیں (ایک Dr، ایک Cr)");
+    if (usable.some((l) => !l.accountId)) return setMsg("!ہر بھری ہوئی لائن پر Account منتخب کریں — خالی لائن save پر خود حذف ہو جائے گی");
+    const utd = usable.reduce((a, l) => a + l.debit, 0), utc = usable.reduce((a, l) => a + l.credit, 0);
+    if (Math.abs(utd - utc) > 0.01) return setMsg(`!Voucher balanced نہیں: Dr ${utd} ≠ Cr ${utc}`);
     try {
       const isEdit = editId !== null;
+      const keepType = h.voucherType;
       const endpoint = "/api/vouchers" + (isEdit ? `?id=${editId}` : "");
       const res = await api<{ voucher: V }>(endpoint, {
         method: isEdit ? "PUT" : "POST",
-        body: JSON.stringify({ header: { ...h, partyId: h.partyId || null }, lines })
+        body: JSON.stringify({ header: { ...h, partyId: h.partyId || null }, lines: usable })
       });
-      setShow(false); reload(); setMsg(`${isEdit ? "Updated" : "Saved"} ${res.voucher?.voucherNo ?? "Voucher"} ✓`);
+      reload();
+      let m = `${isEdit ? "Updated" : "Saved"} ${res.voucher?.voucherNo ?? "Voucher"} ✓`;
+      if (skipped) m += ` · ${skipped} خالی لائن حذف`;
+      setMsg(m);
+      if (isEdit) { setShow(false); }
+      else {
+        // Stay on the entry page with a blank form of the SAME locked type,
+        // and open the saved voucher's print view right here.
+        const newId = res.voucher?.id;
+        setEditId(null); setEditingAuto(false);
+        setH({ voucherType: keepType, date: new Date().toISOString().slice(0, 10), narration: "", partyId: "", documents: "" });
+        setLines([blankVL(), blankVL()]);
+        if (newId) { try { setView(await api(`/api/vouchers?id=${newId}`)); } catch { /* list still shows it */ } }
+      }
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Save failed")); }
   }
 
@@ -153,6 +194,7 @@ export default function VouchersPage() {
 
   return (
     <div>
+    {!show && (<>
       <PageHead title="📒 Vouchers" sub="JV · BRV · BPV · CRV · CPV · ADJ — Party and cost distribution set at line item level"
         actions={<><SearchInput value={q} onChange={setQ} placeholder="Search vouchers…" />
         <select value={filter} onChange={(e) => setFilter(e.target.value)} className={inputCls} style={{ width: "auto" }}>
@@ -160,7 +202,18 @@ export default function VouchersPage() {
         </select>
         <Btn tone="ghost" onClick={exportListCSV}>⬇️ Export List CSV</Btn>
         <Btn tone="ghost" onClick={handlePrintList}>🖨️ Print List (A4)</Btn>
-        <Btn onClick={resetForm}>+ New Voucher</Btn></>} />
+        </>} />
+      <div className="mb-2 text-sm font-bold text-slate-700">1️⃣ پہلے Voucher Type منتخب کریں — پھر Entry اسی type میں lock ہو جائے گی تاکہ bulk entry میں غلط type نہ لگے:</div>
+      <div className="mb-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {TYPES.map((t) => (
+          <button key={t} onClick={() => resetForm(t)} className="rounded-2xl border bg-white p-4 text-left shadow-sm transition hover:border-indigo-400 hover:shadow-md">
+            <div className="text-base font-extrabold">{TYPE_LABEL[t]}</div>
+            <div className="mt-0.5 text-xs text-slate-500">{TYPE_DESC[t]}</div>
+            <div className="mt-2 text-xs font-bold text-indigo-600">＋ {t} Entry شروع کریں →</div>
+          </button>
+        ))}
+      </div>
+      <div className="mb-2 text-sm font-bold text-slate-700">📋 موجودہ Vouchers</div>
 
       {loading ? <div className="text-slate-500">Loading…</div> : (
         <Table head={["Voucher No", "Type", "Date", "Narration", "Debit", "Credit", "Status", "Actions"]}>
@@ -189,101 +242,110 @@ export default function VouchersPage() {
         </Table>
       )}
 
+    </>)}
       {show && (
-        <Modal title={editId ? `Edit Voucher (${editId})` : "New Voucher"} onClose={() => setShow(false)} full>
-          <div className="space-y-4">
-            {editingAuto && (
-              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">
-                🔒 This voucher was auto-posted from an invoice. You may edit the <b>narration, party, cheque details and attachments</b>.
-                Account codes and amounts are locked so they keep matching the source document — edit the invoice itself to change values.
-              </div>
-            )}
-            <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="Type"><select className={inputCls} disabled={editId !== null} value={h.voucherType} onChange={(e) => setH({ ...h, voucherType: e.target.value })}>
-                {TYPES.map((t) => <option key={t} value={t}>{TYPE_LABEL[t]}</option>)}
-              </select></Field>
-              <Field label="Date"><input type="date" className={inputCls} value={h.date} onChange={(e) => setH({ ...h, date: e.target.value })} /></Field>
-              <Field label="Global Narration"><input className={inputCls} value={h.narration} onChange={(e) => setH({ ...h, narration: e.target.value })} placeholder="Being…" /></Field>
+        <div>
+          <PageHead
+            title={editId ? `✏️ Edit Voucher (${editId})` : `${TYPE_LABEL[h.voucherType] ?? h.voucherType} — نئی انٹری`}
+            sub={editingAuto ? "Auto-posted voucher — narration, party, cheque و attachments تبدیل ہو سکتے ہیں" : "یہ type lock ہے تاکہ bulk entry میں غلط type نہ لگے · خالی لائن save پر خود حذف · آخری لائن مکمل کرتے ہی نئی خالی لائن"}
+            actions={<Btn tone="ghost" onClick={() => setShow(false)}>← Voucher Types / فہرست</Btn>}
+          />
+          {editingAuto && (
+            <div className="mb-3 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">
+              🔒 This voucher was auto-posted from an invoice. You may edit the <b>narration, party, cheque details and attachments</b>.
+              Account codes and amounts are locked so they keep matching the source document — edit the invoice itself to change values.
             </div>
-            <div className="rounded-lg bg-slate-100 px-3 py-2 text-[11px] text-slate-600">
-              🔢 Voucher numbers restart at <b>0001 on the 1st of every month</b> (e.g. <b>{h.voucherType}-2026-11-0001</b>). Changing the date above moves the voucher into that month&apos;s sequence.
-            </div>
-
-            <MultiFileUploader label="Attached Voucher Documents — bank slip, deposit slip, supporting bills" value={h.documents} onChange={(urls) => setH({ ...h, documents: urls })} />
-
-            <div className="border-t pt-3">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm font-bold text-slate-700">
-                <span>Account Postings &amp; Analytical Distribution</span>
-                <span className="text-[11px] font-normal text-slate-400">One row per posting · {lines.length} line(s)</span>
+          )}
+          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_310px]">
+            <div className="rounded-2xl border bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-end gap-x-5 gap-y-2">
+                <div>
+                  <div className="mb-1 text-[11px] font-semibold text-slate-500">TYPE 🔒 LOCKED</div>
+                  <Badge tone="green">{TYPE_LABEL[h.voucherType] ?? h.voucherType}</Badge>
+                </div>
+                <label className="min-w-[150px] flex-1 sm:flex-none">
+                  <span className="block text-[11px] font-semibold text-slate-500">Date</span>
+                  <input type="date" className={lineCls} value={h.date} onChange={(e) => setH({ ...h, date: e.target.value })} />
+                </label>
+                <label className="min-w-[220px] flex-1">
+                  <span className="block text-[11px] font-semibold text-slate-500">Global Narration</span>
+                  <input className={lineCls} value={h.narration} onChange={(e) => setH({ ...h, narration: e.target.value })} placeholder="Being…" />
+                </label>
               </div>
-              <div className="space-y-1.5">
+
+              <div className="mt-4 hidden gap-2 text-[10px] font-bold uppercase tracking-wide text-slate-400 lg:grid lg:grid-cols-[minmax(0,2.2fr)_84px_84px_minmax(0,1.25fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_78px_96px_24px]">
+                <span>Account *</span><span className="text-right">Debit</span><span className="text-right">Credit</span><span>Party</span><span>Analytical Distribution</span><span>Narration</span><span>Chq No</span><span>Chq Date</span><span />
+              </div>
+              <div className="mt-1 space-y-1">
                 {lines.map((l, i) => (
-                  <div key={i} className="rounded-lg border bg-slate-50/70 p-2">
-                    <div className="grid gap-1.5 lg:grid-cols-[minmax(0,2.4fr)_86px_86px_minmax(0,1.5fr)_minmax(0,1.4fr)_100px_82px_28px] items-center">
-                      <div>
-                        <label className="text-[10px] text-slate-500 block mb-0.5">Account *</label>
-                        <SearchSelect
-                          value={l.accountId}
-                          disabled={editingAuto}
-                          onChange={(v) => setLines(lines.map((x, xi) => xi === i ? { ...x, accountId: Number(v) } : x))}
-                          options={accOptions}
-                          placeholder="🔍 Search account…"
-                          searchPlaceholder="Type code / name…"
-                          emptyText="No account matches"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-slate-500 block mb-0.5">Debit</label>
-                        <input type="number" className={`${inputCls} text-right`} placeholder="Debit" disabled={editingAuto} value={l.debit} onChange={(e) => setLines(lines.map((x, xi) => xi === i ? { ...x, debit: Number(e.target.value) } : x))} />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-slate-500 block mb-0.5">Credit</label>
-                        <input type="number" className={`${inputCls} text-right`} placeholder="Credit" disabled={editingAuto} value={l.credit} onChange={(e) => setLines(lines.map((x, xi) => xi === i ? { ...x, credit: Number(e.target.value) } : x))} />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-slate-500 block mb-0.5">Party (optional)</label>
-                        <SearchSelect
-                          value={l.partyId || ""}
-                          onChange={(v) => setLines(lines.map((x, xi) => xi === i ? { ...x, partyId: v ? Number(v) : null } : x))}
-                          options={partyOptions}
-                          placeholder="— None —"
-                          searchPlaceholder="Type name…"
-                          emptyText="No party matches"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-slate-500 block mb-0.5">Narration</label>
-                        <input className={inputCls} placeholder="Narration" value={l.narration} onChange={(e) => setLines(lines.map((x, xi) => xi === i ? { ...x, narration: e.target.value } : x))} />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-slate-500 block mb-0.5">Chq No</label>
-                        <input className={inputCls} placeholder="Chq #" value={l.chequeNo} onChange={(e) => setLines(lines.map((x, xi) => xi === i ? { ...x, chequeNo: e.target.value } : x))} />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-slate-500 block mb-0.5">Chq Date</label>
-                        <input type="date" className={inputCls} value={l.chequeDate} onChange={(e) => setLines(lines.map((x, xi) => xi === i ? { ...x, chequeDate: e.target.value } : x))} />
-                      </div>
-                      <div className="flex justify-end pt-2">
-                        <button title="Remove line" className="text-rose-500 hover:text-rose-700 font-bold" onClick={() => setLines(lines.filter((_, xi) => xi !== i))}>✕</button>
-                      </div>
+                  <div key={i} className="grid grid-cols-2 items-center gap-2 border-b border-slate-100 pb-1 lg:grid-cols-[minmax(0,2.2fr)_84px_84px_minmax(0,1.25fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_78px_96px_24px]">
+                    <div className="min-w-0">
+                      <SearchSelect
+                        value={l.accountId}
+                        disabled={editingAuto}
+                        onChange={(v) => touchLine(i, { accountId: Number(v) })}
+                        options={accOptions}
+                        placeholder="🔍 Search account…"
+                        searchPlaceholder="Type code / name…"
+                        emptyText="No account matches"
+                      />
                     </div>
-                    <div className="mt-1.5 lg:pl-0">
-                      <label className="text-[10px] text-slate-500 block mb-0.5">Analytical Distribution</label>
-                      <AnalyticalField value={l.analyticalDistribution} onChange={(v) => setLines(lines.map((x, xi) => xi === i ? { ...x, analyticalDistribution: v } : x))} />
+                    <input type="number" className={`${lineCls} text-right`} placeholder="Debit" disabled={editingAuto} value={l.debit || ""} onChange={(e) => touchLine(i, { debit: Number(e.target.value) })} />
+                    <input type="number" className={`${lineCls} text-right`} placeholder="Credit" disabled={editingAuto} value={l.credit || ""} onChange={(e) => touchLine(i, { credit: Number(e.target.value) })} />
+                    <div className="min-w-0">
+                      <SearchSelect
+                        value={l.partyId || ""}
+                        onChange={(v) => touchLine(i, { partyId: v ? Number(v) : null })}
+                        options={partyOptions}
+                        placeholder="— None —"
+                        searchPlaceholder="Type name…"
+                        emptyText="No party matches"
+                      />
                     </div>
+                    <div className="min-w-0">
+                      <AnalyticalField value={l.analyticalDistribution} onChange={(v) => touchLine(i, { analyticalDistribution: v })} />
+                    </div>
+                    <input className={lineCls} placeholder="Narration" value={l.narration} onChange={(e) => touchLine(i, { narration: e.target.value })} />
+                    <input className={lineCls} placeholder="Chq #" value={l.chequeNo} onChange={(e) => touchLine(i, { chequeNo: e.target.value })} />
+                    <input type="date" className={lineCls} value={l.chequeDate} onChange={(e) => touchLine(i, { chequeDate: e.target.value })} />
+                    {!editingAuto && (
+                      <button title="Remove line" className="text-center font-bold text-rose-500 hover:text-rose-700" onClick={() => setLines(lines.length > 1 ? lines.filter((_, xi) => xi !== i) : [blankVL()])}>✕</button>
+                    )}
                   </div>
                 ))}
               </div>
+              <div className="mt-2 flex flex-wrap items-center gap-3">
+                <Btn small tone="ghost" onClick={() => setLines([...lines, blankVL()])}>+ Add Entry Line</Btn>
+                <span className="text-[11px] text-slate-400">خالی لائن save پر خود بخود حذف ہو جائے گی — voucher balanced ہی save ہوگا۔</span>
+              </div>
+              <div className={`mt-3 rounded-xl p-3 text-right text-sm font-bold ${Math.abs(td - tc) < 0.01 && td > 0 ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
+                Dr Rs {money(td)} = Cr Rs {money(tc)} {Math.abs(td - tc) < 0.01 && td > 0 ? "✓ Balanced" : "✗ Must balance"}
+              </div>
             </div>
-            <div className="mt-3">
-              <Btn small tone="ghost" onClick={() => setLines([...lines, { accountId: 0, debit: 0, credit: 0, narration: "", partyId: null, analyticalDistribution: "", chequeNo: "", chequeDate: "" }])}>+ Add Entry Line</Btn>
-            </div>
-            <div className={`mt-3 rounded-xl p-3 text-right text-sm font-bold ${Math.abs(td - tc) < 0.01 && td > 0 ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
-              Dr Rs {money(td)} = Cr Rs {money(tc)} {Math.abs(td - tc) < 0.01 && td > 0 ? "✓ Balanced" : "✗ Must balance"}
+
+            <div className="space-y-4">
+              <div className="rounded-2xl border bg-white p-4 shadow-sm">
+                <div className="mb-1 text-sm font-bold">📎 Attachments</div>
+                <div className="text-[11px] text-slate-400">Bank slip, deposit slip, supporting bills</div>
+                <MultiFileUploader label="" value={h.documents} onChange={(urls) => setH({ ...h, documents: urls })} />
+                <div className="mt-2 rounded-lg bg-slate-50 px-2 py-1.5 text-[11px] text-slate-600">
+                  🔢 Voucher numbers restart at <b>0001 on the 1st of every month</b> (e.g. <b>{h.voucherType}-2026-11-0001</b>).
+                </div>
+              </div>
+              <div className="rounded-2xl border bg-white p-4 shadow-sm">
+                <div className="space-y-1 text-sm">
+                  <div className="flex justify-between"><span className="text-slate-500">Total Debit</span><b>Rs {money(td)}</b></div>
+                  <div className="flex justify-between"><span className="text-slate-500">Total Credit</span><b>Rs {money(tc)}</b></div>
+                  <div className={`flex justify-between border-t pt-1 font-bold ${Math.abs(td - tc) < 0.01 && td > 0 ? "text-emerald-700" : "text-rose-600"}`}>
+                    <span>Difference</span><span>Rs {money(Math.abs(td - tc))}</span>
+                  </div>
+                </div>
+                <Btn tone="success" onClick={save}><span className="block w-full py-1 text-base">💾 Post Voucher</span></Btn>
+                <button onClick={() => setShow(false)} className="mt-2 w-full rounded-lg border py-2 text-sm text-slate-600">← Types / فہرست پر واپس</button>
+              </div>
             </div>
           </div>
-          <div className="mt-3 flex justify-end gap-2"><Btn tone="ghost" onClick={() => setShow(false)}>Cancel</Btn><Btn tone="success" onClick={save}>💾 Post Voucher</Btn></div>
-        </Modal>
+        </div>
       )}
 
       {view && (
@@ -297,7 +359,9 @@ export default function VouchersPage() {
                     className={`rounded-lg px-3 py-1.5 text-xs font-bold ${printLayout === size ? "bg-slate-900 text-white" : "bg-slate-100"}`}>{size}</button>
                 ))}
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
+                <Btn small tone="ghost" onClick={() => navVoucher(-1)}>◀ Prev</Btn>
+                <Btn small tone="ghost" onClick={() => navVoucher(1)}>Next ▶</Btn>
                 <Btn small tone="ghost" onClick={exportSingleCSV}>⬇️ Export Voucher CSV</Btn>
                 <Btn small onClick={() => window.print()}>🖨️ Print Voucher ({printLayout})</Btn>
               </div>
@@ -386,8 +450,16 @@ export default function VouchersPage() {
             )}
           </div>
 
-          <div className="no-print mt-4 flex justify-end gap-2">
-            <Btn onClick={() => setView(null)}>Close Print Viewer</Btn>
+          <div className="no-print mt-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex gap-2">
+              <Btn tone="ghost" onClick={() => navVoucher(-1)}>◀ Prev</Btn>
+              <Btn tone="ghost" onClick={() => navVoucher(1)}>Next ▶</Btn>
+            </div>
+            <div className="flex gap-2">
+              <Btn tone="ghost" onClick={() => window.print()}>📄 Save as PDF</Btn>
+              <Btn tone="success" onClick={() => { const t = view.voucher.voucherType; setView(null); resetForm(TYPES.includes(t) ? t : "JV"); }}>+ New {view.voucher.voucherType}</Btn>
+              <Btn onClick={() => setView(null)}>Close Print Viewer</Btn>
+            </div>
           </div>
         </Modal>
       )}
