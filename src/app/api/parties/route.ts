@@ -5,7 +5,7 @@ import { eq, and, ilike, or, desc, sql } from "drizzle-orm";
 import { getSessionUser } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
-import { audit } from "@/lib/posting";
+import { audit, countsTowardSettlement, settlementEffect, settlementAmount, voucherFlow } from "@/lib/posting";
 import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 
 async function balances(partyId: number, type: string, user: ScopedUser) {
@@ -24,8 +24,8 @@ async function balances(partyId: number, type: string, user: ScopedUser) {
     }
   }
   for (const v of vchs) {
-    if (type === "customer" && (v.voucherType === "CRV" || v.voucherType === "BRV")) settled += num(v.totalCredit);
-    if (type === "vendor" && (v.voucherType === "CPV" || v.voucherType === "BPV")) settled += num(v.totalDebit);
+    // Receipts/payments settle; refunds move money back; pending/bounced cheques never count.
+    settled += settlementEffect(v, type) * settlementAmount(v);
   }
   return { invoiced, returned, settled, balance: invoiced - returned - settled };
 }
@@ -49,7 +49,42 @@ export async function GET(req: Request) {
     const docScope = scopedWhere(user as ScopedUser, documents.companyId, documents.branchId, { branchOperational: true });
     const docs = await db.select().from(documents).where(and(eq(documents.partyId, p.id), docScope)).orderBy(desc(documents.date)).limit(50);
     const b = await balances(p.id, p.type, user as ScopedUser);
-    return NextResponse.json({ party: { ...p, ...b, outstanding: num(p.openingBalance) + b.balance }, sites, docs });
+    // ---- Party ledger: docs + settlement vouchers; pending cheques listed but excluded ----
+    const vScope = scopedWhere(user as ScopedUser, vouchers.companyId, vouchers.branchId, { branchOperational: true });
+    const vchRows = await db.select().from(vouchers)
+      .where(and(eq(vouchers.partyId, p.id), vScope, sql`${vouchers.status} != 'Cancelled'`))
+      .orderBy(vouchers.date, vouchers.id);
+    type LEntry = { date: string; ref: string; label: string; debit: number; credit: number; excluded: boolean; chequeStatus?: string | null; seq: number };
+    const ledger: LEntry[] = [];
+    const isCust = p.type !== "vendor";
+    const opening = num(p.openingBalance);
+    let running = opening;
+    if (opening !== 0) ledger.push({ date: "", ref: "—", label: "Opening Balance", debit: isCust ? opening : 0, credit: isCust ? 0 : opening, excluded: false, seq: -1 });
+    for (const d of docs) {
+      const amt = num(d.grandTotal);
+      if (isCust && (d.docType === "SINV" || d.docType === "POS")) { running += amt; ledger.push({ date: String(d.date).slice(0, 10), ref: d.docNo, label: "Sales Invoice", debit: amt, credit: 0, excluded: false, seq: d.id }); }
+      else if (isCust && d.docType === "SRET") { running -= amt; ledger.push({ date: String(d.date).slice(0, 10), ref: d.docNo, label: "Sales Return", debit: 0, credit: amt, excluded: false, seq: d.id }); }
+      else if (!isCust && d.docType === "PINV") { running += amt; ledger.push({ date: String(d.date).slice(0, 10), ref: d.docNo, label: "Purchase Invoice", debit: 0, credit: amt, excluded: false, seq: d.id }); }
+      else if (!isCust && d.docType === "PRET") { running -= amt; ledger.push({ date: String(d.date).slice(0, 10), ref: d.docNo, label: "Purchase Return", debit: amt, credit: 0, excluded: false, seq: d.id }); }
+    }
+    for (const v of vchRows) {
+      const flow = voucherFlow(v);
+      if (!flow) continue;
+      const amt = settlementAmount(v);
+      const excluded = !countsTowardSettlement(v);
+      const eff = settlementEffect({ ...v, chequeStatus: null, status: "Posted" }, p.type);
+      const signed = -eff * amt; // + increases the tracked balance (customer receivable / vendor payable)
+      const debit = isCust ? (signed > 0 ? signed : 0) : (signed < 0 ? -signed : 0);
+      const credit = isCust ? (signed < 0 ? -signed : 0) : (signed > 0 ? signed : 0);
+      if (!excluded) running += signed;
+      const label = v.kind === "refund" ? (flow === "in" ? "Refund Received" : "Refund Paid")
+        : flow === "in" ? "Receipt" : "Payment";
+      ledger.push({ date: String(v.date).slice(0, 10), ref: v.voucherNo, label: `${label}${v.chequeNo ? ` · Chq ${v.chequeNo}` : ""}${v.narration ? ` — ${v.narration}` : ""}`, debit: amt > 0 ? debit : 0, credit: amt > 0 ? credit : 0, excluded, chequeStatus: v.chequeStatus ?? null, seq: 1000000 + v.id });
+    }
+    ledger.sort((a, b2) => a.date.localeCompare(b2.date) || a.seq - b2.seq);
+    // recompute running balance in sorted order (excluded rows do not move it)
+    let run2 = opening; const withBalance = ledger.map((e) => { if (!e.excluded && e.seq !== -1) run2 += isCust ? e.debit - e.credit : e.credit - e.debit; return { ...e, balance: Math.round(run2 * 100) / 100 }; });
+    return NextResponse.json({ party: { ...p, ...b, outstanding: num(p.openingBalance) + b.balance }, sites, docs, ledger: withBalance });
   }
   const conds = [];
   if (scoped) conds.push(scoped);

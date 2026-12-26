@@ -26,7 +26,7 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
   const [show, setShow] = useState(false);
   const [edit, setEdit] = useState<Party | null>(null);
   const [form, setForm] = useState<Record<string, unknown>>({ ...EMPTY });
-  const [detail, setDetail] = useState<{ party: Party; sites: Array<{ id: number; siteName: string; address: string | null; contactPerson: string | null; contactNumber: string | null; creditLimit: string; isClosed: boolean }>; docs: Array<{ id: number; docType: string; docNo: string; date: string; grandTotal: string; status: string }> } | null>(null);
+  const [detail, setDetail] = useState<{ party: Party; sites: Array<{ id: number; siteName: string; address: string | null; contactPerson: string | null; contactNumber: string | null; creditLimit: string; isClosed: boolean }>; docs: Array<{ id: number; docType: string; docNo: string; date: string; grandTotal: string; status: string }>; ledger?: Array<{ date: string; ref: string; label: string; debit: number; credit: number; balance: number; excluded: boolean; chequeStatus?: string | null }> } | null>(null);
   const [siteForm, setSiteForm] = useState({ siteName: "", address: "", contactPerson: "", contactNumber: "", creditLimit: 0 });
   const { msg, setMsg, toast } = useToast();
   const set = (k: string, v: unknown) => setForm((f) => ({ ...f, [k]: v }));
@@ -204,6 +204,23 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
             <input className={inputCls} placeholder="Contact number" value={siteForm.contactNumber} onChange={(e) => setSiteForm({ ...siteForm, contactNumber: e.target.value })} />
             <div className="flex gap-2"><input type="number" className={inputCls} placeholder="Limit" value={siteForm.creditLimit} onChange={(e) => setSiteForm({ ...siteForm, creditLimit: Number(e.target.value) })} /><Btn onClick={addSite}>Add</Btn></div>
           </div>
+          {detail.ledger && detail.ledger.length > 0 && (<>
+            <h3 className="mb-2 mt-5 font-bold">📒 Party Ledger {detail.party.type === "vendor" ? "(Payable)" : "(Receivable)"}</h3>
+            <div className="max-h-80 overflow-y-auto">
+            <Table head={["Date", "Ref", "Description", "Debit", "Credit", "Balance"]}>
+              {detail.ledger.map((e, i) => (
+                <tr key={i} className={e.excluded ? "bg-amber-50 text-amber-800" : ""}>
+                  <td className="px-3 py-1.5 text-xs">{e.date || "—"}</td>
+                  <td className="px-3 py-1.5 font-mono text-xs font-bold whitespace-nowrap">{e.ref}</td>
+                  <td className="px-3 py-1.5 text-xs">{e.label}{e.excluded && <span className="ml-1">{e.chequeStatus === "bounced" ? <Badge tone="red">✗ Cheque bounced — not counted</Badge> : <Badge tone="amber">⏳ Cheque pending — not counted</Badge>}</span>}</td>
+                  <td className="px-3 py-1.5 text-right">{e.debit ? money(e.debit) : "—"}</td>
+                  <td className="px-3 py-1.5 text-right">{e.credit ? money(e.credit) : "—"}</td>
+                  <td className="px-3 py-1.5 text-right font-bold">{money(e.balance)}</td>
+                </tr>
+              ))}
+            </Table></div>
+            <div className="mt-1 text-[11px] text-slate-400">⏳ Pending cheques ledger میں نظر آتے ہیں لیکن running balance میں شامل نہیں — clearance کے بعد خود شامل ہو جائیں گے۔</div>
+          </>)}
           <h3 className="mb-2 mt-5 font-bold">🧾 Recent Documents</h3>
           <Table head={["Doc No", "Type", "Date", "Total", "Status"]}>
             {detail.docs.map((d) => (

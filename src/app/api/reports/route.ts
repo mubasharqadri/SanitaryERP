@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { documents, documentLines, parties, items, stockLedger, vouchers, voucherLines, salesmen, accounts } from "@/db/schema";
-import { eq, sql, and, gte, lte, inArray } from "drizzle-orm";
+import { eq, sql, and, gte, lte, inArray, desc } from "drizzle-orm";
 import { getSessionUser } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
 import { stockMap } from "@/app/api/items/route";
+import { countsTowardSettlement, settlementEffect, settlementAmount, voucherFlow } from "@/lib/posting";
 import { scopedWhere, type ScopedUser } from "@/lib/scope";
 
 export const dynamic = "force-dynamic";
@@ -122,6 +123,22 @@ export async function GET(req: Request) {
     return NextResponse.json({ rows: out });
   }
 
+  if (type === "cheques") {
+    const rows = await db.select().from(vouchers)
+      .where(and(voucherScope, sql`${vouchers.chequeStatus} is not null`))
+      .orderBy(desc(vouchers.chequeDate), desc(vouchers.id)).limit(1000);
+    const allP = await db.select().from(parties).where(partyScope);
+    const pmap: Record<number, { name: string; type: string }> = {};
+    for (const pp of allP) pmap[pp.id] = { name: pp.name, type: pp.type };
+    const out = rows.map((v) => ({
+      ...v,
+      partyName: v.partyId ? pmap[v.partyId]?.name ?? "—" : "—",
+      partyType: v.partyId ? pmap[v.partyId]?.type ?? "" : "",
+      direction: v.flow === "out" ? "issued" : "received",
+    }));
+    return NextResponse.json({ rows: out });
+  }
+
   if (type === "aging") {
     const allP = await db.select().from(parties).where(and(partyScope, eq(parties.type, "customer")));
     const docs = await db.select().from(documents).where(and(docScope, sql`${documents.status} != 'Cancelled'`));
@@ -140,9 +157,9 @@ export async function GET(req: Request) {
         if (!lastDate || String(d.date) > lastDate) { lastDate = String(d.date); lastAmt = amt; }
       }
       for (const d of docs.filter((x) => x.partyId === p.id && x.docType === "SRET")) invoiced -= num(d.grandTotal);
-      for (const v of vchs.filter((x) => x.partyId === p.id && (x.voucherType === "CRV" || x.voucherType === "BRV"))) {
-        settled += num(v.totalCredit);
-        if (!lastPayDate || String(v.date) > lastPayDate) { lastPayDate = String(v.date); lastPayAmt = num(v.totalCredit); }
+      for (const v of vchs.filter((x) => x.partyId === p.id)) {
+        settled += settlementEffect(v, "customer") * settlementAmount(v);
+        if (countsTowardSettlement(v) && voucherFlow(v) === "in" && (!lastPayDate || String(v.date) > lastPayDate)) { lastPayDate = String(v.date); lastPayAmt = settlementAmount(v); }
       }
       const outstanding = invoiced - settled;
       if (Math.abs(outstanding) < 0.5 && invoiced < 0.5) continue;

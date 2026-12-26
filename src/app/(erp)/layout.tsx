@@ -50,6 +50,8 @@ const NAV: Array<{ section: string; links: NavLink[] }> = [
   {
     section: "Accounts", links: [
       { href: "/accounts/chart", icon: "🗂️", label: "Chart of Accounts" },
+      { href: "/accounts/customer-receipts", icon: "🧾", label: "Customer Receipts" },
+      { href: "/accounts/vendor-payments", icon: "💸", label: "Vendor Payments" },
       { href: "/accounts/vouchers", icon: "📒", label: "Vouchers" },
       { href: "/accounts/trial", icon: "⚖️", label: "Trial Balance" },
       { href: "/accounts/profit-loss", icon: "📈", label: "Profit & Loss" },
@@ -66,6 +68,8 @@ const NAV: Array<{ section: string; links: NavLink[] }> = [
       { href: "/reports/commission", icon: "🤝", label: "Commission" },
       { href: "/reports/online", icon: "🛒", label: "Online Orders" },
       { href: "/reports/tax", icon: "🇵🇰", label: "Sales Tax & AIT" },
+      { href: "/reports/cheques", icon: "🔖", label: "Cheque Register" },
+      { href: "/reports/promises", icon: "🤝", label: "Payment Promises" },
     ],
   },
   {
