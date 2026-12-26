@@ -9,6 +9,8 @@ import { audit } from "@/lib/posting";
 import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 import { toPublicCatalogItem } from "@/lib/catalog";
 
+export const dynamic = "force-dynamic";
+
 export async function stockMap(scopeUser?: ScopedUser): Promise<Record<number, { stock: number; sold30: number; soldTotal: number }>> {
   const itemScope = scopeUser ? scopedWhere(scopeUser, items.companyId, items.branchId, { allowCompanyWide: true }) : undefined;
   const moveScope = scopeUser ? scopedWhere(scopeUser, stockLedger.companyId, stockLedger.branchId, { branchOperational: true }) : undefined;

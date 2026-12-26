@@ -17,6 +17,8 @@ const STOCK_DIR: Record<string, "in" | "out" | "none"> = {
 const SALES_SIDE = ["QUOT", "SO", "SINV", "POS", "SRET"];
 const FBR_TYPES = ["SINV", "POS", "SRET"];
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -128,10 +130,10 @@ export async function POST(req: Request) {
   let writeScope;
   try { writeScope = await resolveWriteScope(user as ScopedUser, h.companyId ? Number(h.companyId) : undefined, h.branchId ? Number(h.branchId) : undefined); }
   catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch scope" }, { status: 400 }); }
-  const rawLines = (body.lines ?? []) as Array<{ itemId?: number | null; description?: string; qty: number; unit?: string; rate: number; discountPct?: number; returnCondition?: string; itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; furtherTaxRate?: number | string; aitSection?: string; aitRate?: number | string }>;
+  const rawLines = (body.lines ?? []) as Array<{ itemId?: number | null; description?: string; qty: number; unit?: string; rate: number; discountPct?: number; returnCondition?: string; itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; furtherTaxRate?: number | string; aitSection?: string; aitRate?: number | string; adjDirection?: string }>;
   if (!rawLines.length) return NextResponse.json({ error: "Add at least one line item" }, { status: 400 });
 
-  const partyId = h.partyId ? Number(h.partyId) : null;
+  const partyId = docType === "ADJ" ? null : (h.partyId ? Number(h.partyId) : null);
   const pRows = partyId ? await db.select().from(parties).where(eq(parties.id, partyId)).limit(1) : [];
   const party = pRows[0] ?? null;
 
@@ -152,8 +154,19 @@ export async function POST(req: Request) {
   const normLines = rawLines.map((l) => ({
     ...l,
     itemType: (l as { itemType?: string }).itemType === "services" ? "services" : "goods",
-    taxExempt: (l as { taxExempt?: boolean }).taxExempt === true,
+    // Stock adjustments are internal corrections: no party, no sales tax, no AIT.
+    // Direction is per line ('in' adds stock, 'out' reduces it); qty stays positive.
+    taxExempt: docType === "ADJ" ? true : (l as { taxExempt?: boolean }).taxExempt === true,
+    aitSection: docType === "ADJ" ? "none" : l.aitSection,
+    aitRate: docType === "ADJ" ? undefined : l.aitRate,
+    adjDirection: l.adjDirection === "out" ? "out" : "in",
+    discountPct: docType === "ADJ" ? 0 : l.discountPct,
   }));
+
+  if (docType === "ADJ") {
+    if (normLines.some((l) => !l.itemId)) return NextResponse.json({ error: "Stock adjustment: select an item on every line." }, { status: 400 });
+    if (normLines.some((l) => !(num(l.qty) > 0))) return NextResponse.json({ error: "Stock adjustment: every line needs a quantity above zero — pick Stock In or Stock Out for the direction." }, { status: 400 });
+  }
 
   if (tax.strictValidation && SALES_SIDE.includes(docType) && normLines.some((l) => !l.taxExempt && num(l.qty) * num(l.rate) > 0)) {
     if (!validateNTN(fbr.ntn)) return NextResponse.json({ error: "Strict tax mode: seller NTN is invalid. Fix it in Settings → FBR before posting taxable invoices." }, { status: 400 });
@@ -163,7 +176,7 @@ export async function POST(req: Request) {
   const globalRate = h.salesTaxRate !== undefined && h.salesTaxRate !== "" ? num(h.salesTaxRate) : num(tax.salesTaxRate);
   const filer = ((h.buyerFilerStatus ?? party?.filerStatus ?? "non_filer") as FilerStatus);
   const first = computeTotals(normLines, {
-    discountPct: h.discountPct, discountLumpsum: h.discountLumpsum,
+    discountPct: docType === "ADJ" ? 0 : h.discountPct, discountLumpsum: docType === "ADJ" ? 0 : h.discountLumpsum,
     defaultSalesTaxRate: globalRate,
     buyerRegistered: !!party?.salesTaxRegistered,
     chargeFurtherTax: tax.enableFurtherTax && (h.chargeFurtherTax ?? true) && SALES_SIDE.includes(docType),
@@ -174,7 +187,8 @@ export async function POST(req: Request) {
     aitGoodsFiler: tax.aitGoodsFiler, aitGoodsLate: tax.aitGoodsLate, aitGoodsNon: tax.aitGoodsNon,
     aitServicesFiler: tax.aitServicesFiler, aitServicesLate: tax.aitServicesLate, aitServicesNon: tax.aitServicesNon,
     aitContractFiler: tax.aitContractFiler, aitContractLate: tax.aitContractLate, aitContractNon: tax.aitContractNon,
-    transport: h.transportCharges, labor: h.laborCharges,
+    transport: docType === "ADJ" ? 0 : h.transportCharges, labor: docType === "ADJ" ? 0 : h.laborCharges,
+    allowNegativeGrand: docType === "ADJ",
   });
   const lines = first.lines;
   const salesTax = first.salesTax;
@@ -191,19 +205,19 @@ export async function POST(req: Request) {
       docType, docNo, date,
       partyId,
       warehouseId: h.warehouseId ? Number(h.warehouseId) : null,
-      salesmanId: h.salesmanId ? Number(h.salesmanId) : null,
+      salesmanId: docType === "ADJ" ? null : (h.salesmanId ? Number(h.salesmanId) : null),
       currencyId: h.currencyId ? Number(h.currencyId) : null,
       exchangeRate: String(h.exchangeRate ?? 1),
-      subtotal: String(first.subtotal), discountPct: String(h.discountPct ?? 0),
-      discountLumpsum: String(h.discountLumpsum ?? 0),
-      salesTax: String(salesTax), salesTaxRate: String(globalRate),
+      subtotal: String(first.subtotal), discountPct: String(docType === "ADJ" ? 0 : (h.discountPct ?? 0)),
+      discountLumpsum: String(docType === "ADJ" ? 0 : (h.discountLumpsum ?? 0)),
+      salesTax: String(salesTax), salesTaxRate: String(docType === "ADJ" ? 0 : globalRate),
       furtherTax: String(furtherTax),
       furtherTaxRate: String(furtherTax > 0 ? num(tax.furtherTaxRate) : 0),
       incomeTax: String(aitAmount),
       aitRate: String(aitRate), aitAmount: String(aitAmount),
       aitSection, buyerFilerStatus: filer,
-      transportCharges: String(h.transportCharges ?? 0), laborCharges: String(h.laborCharges ?? 0),
-      grandTotal: String(grandTotal), paidAmount: String(h.paidAmount ?? 0),
+      transportCharges: String(docType === "ADJ" ? 0 : (h.transportCharges ?? 0)), laborCharges: String(docType === "ADJ" ? 0 : (h.laborCharges ?? 0)),
+      grandTotal: String(grandTotal), paidAmount: String(docType === "ADJ" ? 0 : (h.paidAmount ?? 0)),
       paymentMode: h.paymentMode || "credit",
       status: h.status || (docType === "SO" || docType === "PO" ? "Open" : "Posted"),
       fbrStatus: FBR_TYPES.includes(docType) ? "not_synced" : "not_required",
@@ -228,6 +242,7 @@ export async function POST(req: Request) {
         description: desc || null, qty: String(l.qty), unit: l.unit || "PCS",
         rate: String(l.rate), discountPct: String(l.discountPct ?? 0),
         discountAmt: String(l.discountAmt), amount: String(l.amount),
+        adjDirection: l.adjDirection === "out" ? "out" : "in",
         returnCondition: rawL?.returnCondition || "normal",
         itemType: l.itemType, salesTaxRate: String(l.salesTaxRate), salesTax: String(l.salesTax),
         furtherTaxRate: String(l.furtherTaxRate), furtherTax: String(l.furtherTax),
@@ -236,7 +251,7 @@ export async function POST(req: Request) {
       });
     }
     const dir = STOCK_DIR[docType] ?? "none";
-    await postStock(createdDoc.id, docType, date, createdDoc.warehouseId, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal" })), dir, `${docType} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
+    await postStock(createdDoc.id, docType, date, createdDoc.warehouseId, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal", adjDirection: l.adjDirection === "out" ? "out" : "in" })), dir, `${docType} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
     await postFinancialVoucher({
       docId: createdDoc.id, docType, docNo, date, partyId: createdDoc.partyId,
       grandTotal, paidAmount: num(h.paidAmount), paymentMode: createdDoc.paymentMode,
@@ -295,10 +310,10 @@ export async function PUT(req: Request) {
   const h = body.header ?? {};
   const docType = oldDoc.docType;
   const date = String(h.date || oldDoc.date || todayISO());
-  const rawLines = (body.lines ?? []) as Array<{ itemId?: number | null; description?: string; qty: number; unit?: string; rate: number; discountPct?: number; returnCondition?: string; itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; furtherTaxRate?: number | string; aitSection?: string; aitRate?: number | string }>;
+  const rawLines = (body.lines ?? []) as Array<{ itemId?: number | null; description?: string; qty: number; unit?: string; rate: number; discountPct?: number; returnCondition?: string; itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; furtherTaxRate?: number | string; aitSection?: string; aitRate?: number | string; adjDirection?: string }>;
   if (!rawLines.length) return NextResponse.json({ error: "Add at least one line item" }, { status: 400 });
 
-  const partyId = h.partyId ? Number(h.partyId) : null;
+  const partyId = docType === "ADJ" ? null : (h.partyId ? Number(h.partyId) : null);
   const pRows = partyId ? await db.select().from(parties).where(eq(parties.id, partyId)).limit(1) : [];
   const party = pRows[0] ?? null;
 
@@ -316,8 +331,19 @@ export async function PUT(req: Request) {
   const normLines = rawLines.map((l) => ({
     ...l,
     itemType: (l as { itemType?: string }).itemType === "services" ? "services" : "goods",
-    taxExempt: (l as { taxExempt?: boolean }).taxExempt === true,
+    // Stock adjustments are internal corrections: no party, no sales tax, no AIT.
+    // Direction is per line ('in' adds stock, 'out' reduces it); qty stays positive.
+    taxExempt: docType === "ADJ" ? true : (l as { taxExempt?: boolean }).taxExempt === true,
+    aitSection: docType === "ADJ" ? "none" : l.aitSection,
+    aitRate: docType === "ADJ" ? undefined : l.aitRate,
+    adjDirection: l.adjDirection === "out" ? "out" : "in",
+    discountPct: docType === "ADJ" ? 0 : l.discountPct,
   }));
+
+  if (docType === "ADJ") {
+    if (normLines.some((l) => !l.itemId)) return NextResponse.json({ error: "Stock adjustment: select an item on every line." }, { status: 400 });
+    if (normLines.some((l) => !(num(l.qty) > 0))) return NextResponse.json({ error: "Stock adjustment: every line needs a quantity above zero — pick Stock In or Stock Out for the direction." }, { status: 400 });
+  }
 
   if (tax.strictValidation && SALES_SIDE.includes(docType) && normLines.some((l) => !l.taxExempt && num(l.qty) * num(l.rate) > 0)) {
     if (!validateNTN(fbr.ntn)) return NextResponse.json({ error: "Strict tax mode: seller NTN is invalid." }, { status: 400 });
@@ -327,7 +353,7 @@ export async function PUT(req: Request) {
   const globalRate = h.salesTaxRate !== undefined && h.salesTaxRate !== "" ? num(h.salesTaxRate) : num(tax.salesTaxRate);
   const filer = ((h.buyerFilerStatus ?? party?.filerStatus ?? "non_filer") as FilerStatus);
   const first = computeTotals(normLines, {
-    discountPct: h.discountPct, discountLumpsum: h.discountLumpsum,
+    discountPct: docType === "ADJ" ? 0 : h.discountPct, discountLumpsum: docType === "ADJ" ? 0 : h.discountLumpsum,
     defaultSalesTaxRate: globalRate,
     buyerRegistered: !!party?.salesTaxRegistered,
     chargeFurtherTax: tax.enableFurtherTax && (h.chargeFurtherTax ?? true) && SALES_SIDE.includes(docType),
@@ -338,7 +364,8 @@ export async function PUT(req: Request) {
     aitGoodsFiler: tax.aitGoodsFiler, aitGoodsLate: tax.aitGoodsLate, aitGoodsNon: tax.aitGoodsNon,
     aitServicesFiler: tax.aitServicesFiler, aitServicesLate: tax.aitServicesLate, aitServicesNon: tax.aitServicesNon,
     aitContractFiler: tax.aitContractFiler, aitContractLate: tax.aitContractLate, aitContractNon: tax.aitContractNon,
-    transport: h.transportCharges, labor: h.laborCharges,
+    transport: docType === "ADJ" ? 0 : h.transportCharges, labor: docType === "ADJ" ? 0 : h.laborCharges,
+    allowNegativeGrand: docType === "ADJ",
   });
   const lines = first.lines;
   const salesTax = first.salesTax;
@@ -363,19 +390,19 @@ export async function PUT(req: Request) {
       date,
       partyId,
       warehouseId: h.warehouseId ? Number(h.warehouseId) : null,
-      salesmanId: h.salesmanId ? Number(h.salesmanId) : null,
+      salesmanId: docType === "ADJ" ? null : (h.salesmanId ? Number(h.salesmanId) : null),
       currencyId: h.currencyId ? Number(h.currencyId) : null,
       exchangeRate: String(h.exchangeRate ?? 1),
-      subtotal: String(first.subtotal), discountPct: String(h.discountPct ?? 0),
-      discountLumpsum: String(h.discountLumpsum ?? 0),
-      salesTax: String(salesTax), salesTaxRate: String(globalRate),
+      subtotal: String(first.subtotal), discountPct: String(docType === "ADJ" ? 0 : (h.discountPct ?? 0)),
+      discountLumpsum: String(docType === "ADJ" ? 0 : (h.discountLumpsum ?? 0)),
+      salesTax: String(salesTax), salesTaxRate: String(docType === "ADJ" ? 0 : globalRate),
       furtherTax: String(furtherTax),
       furtherTaxRate: String(furtherTax > 0 ? num(tax.furtherTaxRate) : 0),
       incomeTax: String(aitAmount),
       aitRate: String(aitRate), aitAmount: String(aitAmount),
       aitSection, buyerFilerStatus: filer,
-      transportCharges: String(h.transportCharges ?? 0), laborCharges: String(h.laborCharges ?? 0),
-      grandTotal: String(grandTotal), paidAmount: String(h.paidAmount ?? 0),
+      transportCharges: String(docType === "ADJ" ? 0 : (h.transportCharges ?? 0)), laborCharges: String(docType === "ADJ" ? 0 : (h.laborCharges ?? 0)),
+      grandTotal: String(grandTotal), paidAmount: String(docType === "ADJ" ? 0 : (h.paidAmount ?? 0)),
       paymentMode: h.paymentMode || "credit",
       status: h.status || oldDoc.status,
       validUntil: h.validUntil || null, notes: h.notes || null,
@@ -403,6 +430,7 @@ export async function PUT(req: Request) {
         description: desc || null, qty: String(l.qty), unit: l.unit || "PCS",
         rate: String(l.rate), discountPct: String(l.discountPct ?? 0),
         discountAmt: String(l.discountAmt), amount: String(l.amount),
+        adjDirection: l.adjDirection === "out" ? "out" : "in",
         returnCondition: rawL?.returnCondition || "normal",
         itemType: l.itemType, salesTaxRate: String(l.salesTaxRate), salesTax: String(l.salesTax),
         furtherTaxRate: String(l.furtherTaxRate), furtherTax: String(l.furtherTax),
@@ -413,7 +441,7 @@ export async function PUT(req: Request) {
 
     // Re-post stock ledger + financial vouchers
     const dir = STOCK_DIR[docType] ?? "none";
-    await postStock(id, docType, date, h.warehouseId ? Number(h.warehouseId) : null, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal" })), dir, `${docType} ${oldDoc.docNo}`, writeScope.companyId, writeScope.branchId, tx);
+    await postStock(id, docType, date, h.warehouseId ? Number(h.warehouseId) : null, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal", adjDirection: l.adjDirection === "out" ? "out" : "in" })), dir, `${docType} ${oldDoc.docNo}`, writeScope.companyId, writeScope.branchId, tx);
     await postFinancialVoucher({
       docId: id, docType, docNo: oldDoc.docNo, date, partyId,
       grandTotal, paidAmount: num(h.paidAmount), paymentMode: h.paymentMode || "credit",

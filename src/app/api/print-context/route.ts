@@ -6,6 +6,8 @@ import { getSessionUser } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
 
 /** Print branding for the logged-in company + branch selection. */
+export const dynamic = "force-dynamic";
+
 export async function GET() {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

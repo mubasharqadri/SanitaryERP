@@ -9,6 +9,8 @@ import { validateNTN, validateSTRN } from "@/lib/tax";
 
 type Check = { name: string; status: "pass" | "warn" | "fail"; detail: string };
 
+export const dynamic = "force-dynamic";
+
 export async function GET() {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

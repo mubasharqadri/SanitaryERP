@@ -1,9 +1,16 @@
 "use client";
 import { useState } from "react";
-import { api, useApi, PageHead, Btn, Field, inputCls, Table, Badge, Modal, money, PrintDoc, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption } from "@/components/erp";
+import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
 
 const num = (v: unknown) => (v === null || v === undefined || v === "" ? 0 : Number(v) || 0);
+
+/* Compact one-view editor styles: fields are marked by a single bottom line
+   instead of a full box, so a whole document fits on one screen. */
+const lblCls = "block text-[10px] font-semibold uppercase tracking-wide text-slate-500";
+const fldCls = "w-full border-0 border-b border-slate-300 bg-transparent px-1 py-1 text-[13px] leading-5 text-slate-900 outline-none hover:border-slate-400 focus:border-indigo-600";
+const cellCls = "w-full border-0 border-b border-transparent bg-transparent px-1 py-1 text-[13px] leading-5 text-slate-900 outline-none hover:border-slate-300 focus:border-indigo-600";
+const cellNumCls = "w-full border-0 border-b border-transparent bg-transparent px-1 py-0.5 text-right text-[13px] leading-5 text-slate-900 outline-none hover:border-slate-300 focus:border-indigo-600";
 
 export type Doc = {
   id: number; docType: string; docNo: string; date: string; partyId: number | null;
@@ -22,10 +29,10 @@ type DocLine = {
   discountPct?: number; discountAmt?: number; amount?: number; returnCondition?: string;
   itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; salesTax?: number;
   furtherTaxRate?: number | string; furtherTax?: number;
-  aitSection?: string; aitRate?: number | string; aitAmount?: number;
+  aitSection?: string; aitRate?: number | string; aitAmount?: number; adjDirection?: string;
 };
 type PrintLine = { description?: string | null; qty: number; rate: number; amount: number; discountPct?: number; discountAmt?: number;
-  salesTaxRate?: number | string; salesTax?: number; taxExempt?: boolean; aitAmount?: number; unit?: string };
+  salesTaxRate?: number | string; salesTax?: number; taxExempt?: boolean; aitAmount?: number; unit?: string; adjDirection?: string };
 type Party = { id: number; name: string; filerStatus: string; salesTaxRegistered: boolean; ntn: string | null; strn: string | null; cnic: string | null; contactPic?: string | null; city?: string | null; area?: string | null; phone?: string | null; mobile?: string | null; email?: string | null; province?: string | null };
 type TaxSettings = {
   salesTaxRate: string; enableSalesTax: boolean; furtherTaxRate: string; enableFurtherTax: boolean;
@@ -59,8 +66,8 @@ const DOC_PRINT_TITLE: Record<string, string> = {
 
 export function DocManager({ docType, title, icon, showConvert = true }: { docType: string; title: string; icon: string; showConvert?: boolean }) {
   const { data, loading, reload } = useApi<{ documents: Doc[] }>(`/api/documents?type=${docType}`);
-  const { data: partyData } = useApi<{ parties: Party[] }>(`/api/parties?type=${PARTY_TYPE[docType] ?? "customer"}`);
-  const { data: itemData } = useApi<{ items: Array<{ id: number; code: string; name: string; salePrice: string; costPrice: string; unit: string; stock: number; pictures: string | null }> }>("/api/items");
+  const { data: partyData } = useApi<{ parties: Party[] }>(docType === "ADJ" ? null : `/api/parties?type=${PARTY_TYPE[docType] ?? "customer"}`);
+  const { data: itemData, error: itemsError, loading: itemsLoading, reload: reloadItems } = useApi<{ items: Array<{ id: number; code: string; name: string; salePrice: string; costPrice: string; unit: string; stock: number; pictures: string | null }> }>("/api/items");
   const { data: whData } = useApi<{ rows: Array<{ id: number; name: string }> }>("/api/admin?entity=warehouses");
   const { data: smData } = useApi<{ rows: Array<{ id: number; name: string }> }>("/api/admin?entity=salesmen");
   const { data: taxData } = useApi<{ settings: TaxSettings }>("/api/tax");
@@ -80,6 +87,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const set = (k: string, v: string | number | boolean) => setH((x) => ({ ...x, [k]: v }));
 
   const tax = taxData?.settings;
+  const isAdj = docType === "ADJ";
   const isPurchase = docType === "PO" || docType === "PINV" || docType === "PRET";
   const party = (partyData?.parties ?? []).find((p) => String(p.id) === h.partyId) ?? null;
   const filer: string = h.buyerFilerStatus || party?.filerStatus || "non_filer";
@@ -96,12 +104,12 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const lineCalc = lines.map((l) => {
     const g = l.qty * l.rate;
     const taxable = Math.round((g - (g * (l.discountPct ?? 0)) / 100) * 100) / 100;
-    const exempt = !!l.taxExempt;
+    const exempt = isAdj ? true : !!l.taxExempt;
     const r = exempt ? 0 : (l.salesTaxRate === undefined || l.salesTaxRate === "" ? globalRate : Number(l.salesTaxRate));
     const st = Math.round(((taxable * r) / 100) * 100) / 100;
     const fr = ftAllowed && !exempt && taxable > 0 ? Number(tax?.furtherTaxRate ?? 4) : 0;
     const ft = Math.round((((taxable + st) * fr) / 100) * 100) / 100;
-    const sec = l.aitSection === "none" ? "none" : (l.aitSection && l.aitSection !== "" ? l.aitSection : (tax?.enableAit === false ? "none" : (tax?.defaultAitSection ?? "goods")));
+    const sec = isAdj ? "none" : (l.aitSection === "none" ? "none" : (l.aitSection && l.aitSection !== "" ? l.aitSection : (tax?.enableAit === false ? "none" : (tax?.defaultAitSection ?? "goods"))));
     const ar = !sec || sec === "none" ? 0 : (l.aitRate !== undefined && l.aitRate !== "" ? Number(l.aitRate) : aitRate(tax, sec, filer));
     const at = Math.round(((taxable * ar) / 100) * 100) / 100;
     return { taxable, st, ft, total: taxable + st + ft, ait: at };
@@ -110,7 +118,10 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const afterPct = subtotal - (subtotal * h.discountPct) / 100 - h.discountLumpsum;
   const salesTax = lineCalc.reduce((a, c) => a + c.st, 0);
   const furtherTax = lineCalc.reduce((a, c) => a + c.ft, 0);
-  const grand = Math.max(0, afterPct + salesTax + furtherTax + h.transportCharges + h.laborCharges);
+  const adjSignedTotal = (l: DocLine) => (l.adjDirection === "out" ? -1 : 1) * l.qty * l.rate;
+  const adjInTotal = lines.reduce((a, l) => a + (l.adjDirection === "out" ? 0 : l.qty * l.rate), 0);
+  const adjOutTotal = lines.reduce((a, l) => a + (l.adjDirection === "out" ? l.qty * l.rate : 0), 0);
+  const grand = isAdj ? Math.round(lines.reduce((a, l) => a + adjSignedTotal(l), 0) * 100) / 100 : Math.max(0, afterPct + salesTax + furtherTax + h.transportCharges + h.laborCharges);
   const goodsTax = lines.reduce((a, l, i) => a + ((l.itemType || "goods") === "goods" ? lineCalc[i].st : 0), 0);
   const svcTax = lines.reduce((a, l, i) => a + ((l.itemType || "goods") === "services" ? lineCalc[i].st : 0), 0);
   const svcTotal = lines.reduce((a, l, i) => a + ((l.itemType || "goods") === "services" ? lineCalc[i].taxable : 0), 0);
@@ -118,7 +129,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const ftRate = ftAllowed ? Number(tax?.furtherTaxRate ?? 4) : 0;
   const aitR = !tax?.enableAit || aitSection === "none" ? 0 : (h.aitRateOverride !== "" ? Number(h.aitRateOverride) : aitRate(tax, aitSection, filer));
   const aitAmt = Math.round(aitTotal * 100) / 100;
-  const netPayable = Math.max(0, Math.round((grand - aitAmt) * 100) / 100);
+  const netPayable = isAdj ? grand : Math.max(0, Math.round((grand - aitAmt) * 100) / 100);
 
   const defaultCompany = (coData?.rows ?? []).find((c) => c.isDefault) ?? (coData?.rows ?? [])[0];
   const printCtx = usePrintContext();
@@ -207,7 +218,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
             walkinPhone: h.walkinPhone || null, walkinAddress: h.walkinAddress || null, walkinCity: h.walkinCity || null,
           },
           lines: usable.map((l) => ({
-            ...l,
+            ...l, adjDirection: l.adjDirection === "out" ? "out" : "in",
             itemType: l.itemType || "goods",
             taxExempt: !!l.taxExempt,
             salesTaxRate: l.salesTaxRate === "" || l.salesTaxRate === undefined ? undefined : Number(l.salesTaxRate),
@@ -247,7 +258,6 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
 
   const partyName = (id: number | null) => (partyData?.parties ?? []).find((p) => p.id === id)?.name ?? (id ? "#" + id : "—");
   const isWalkin = !!party && party.name.toLowerCase().includes("walk-in");
-  const isOnline = !!party && party.name.toLowerCase().includes("online");
   const isRet = docType === "SRET" || docType === "PRET";
   const showFbr = FBR_TYPES.includes(docType);
   // Attach up to 4 product photos of the invoiced items to the printed document
@@ -279,7 +289,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
 
   return (
     <div>
-      <PageHead title={`${icon} ${title}`} sub={`${data?.documents.length ?? 0} document(s) · Sales Tax 18% · Further Tax · AIT u/s 153 · FBR e-invoicing`}
+      <PageHead title={`${icon} ${title}`} sub={isAdj ? `${data?.documents.length ?? 0} adjustment note(s) · Stock In adds stock, Stock Out reduces it · valued at adjustment rate` : `${data?.documents.length ?? 0} document(s) · Sales Tax 18% · Further Tax · AIT u/s 153 · FBR e-invoicing`}
         actions={<Btn onClick={resetForm}>+ New</Btn>} />
       {loading ? <div className="text-slate-500">Loading…</div> : (
         <Table head={showFbr ? ["Doc No", "Date", "Party", "Linked Doc", "Total", "FBR Status", "Status", "Actions"] : ["Doc No", "Date", "Party", "Linked Doc", "Total", "Status", "Actions"]}>
@@ -317,29 +327,31 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       )}
 
       {show && (
-        <Modal title={editId ? `Edit ${title} (${editId})` : `New ${title}`} onClose={() => setShow(false)} full>
-          <div className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-5">
-              <div>
-                <span className="mb-1 block text-xs font-medium text-slate-600">
-                  {`Party ${party ? `· ${FILER_BADGE[party.filerStatus] ?? party.filerStatus} · ${party.salesTaxRegistered ? "ST-Registered" : "Unregistered"}` : ""}`}
-                </span>
-                <SearchSelect
-                  value={h.partyId}
-                  onChange={(v) => set("partyId", v)}
-                  options={partyOptions}
-                  placeholder="🔍 Search customer / vendor…"
-                  searchPlaceholder="Type name, NTN or CNIC…"
-                  emptyText="No party matches your search"
-                />
-              </div>
-
-              {(docType === "SRET" || docType === "PRET") && (
-                <div>
-                  <span className="mb-1 block text-xs font-medium text-slate-600">
-                    {`Link to ${docType === "SRET" ? "Sales" : "Purchase"} Invoice`}
+        <Modal title={isAdj ? (editId ? `Edit Stock Adjustment (${editId})` : "New Stock Adjustment") : (editId ? `Edit ${title} (${editId})` : `New ${title}`)} onClose={() => setShow(false)} full>
+          <div className="space-y-2 text-[13px]">
+            {/* ---- Header strip: party/date/warehouse + attachments at the right ---- */}
+            <div className="flex flex-wrap items-end gap-x-4 gap-y-1">
+              {!isAdj && (
+                <div className="min-w-[220px] flex-1">
+                  <span className={lblCls}>
+                    {`Party${party ? ` · ${FILER_BADGE[party.filerStatus] ?? party.filerStatus} · ${party.salesTaxRegistered ? "ST-Registered" : "Unregistered"}` : ""}`}
                   </span>
                   <SearchSelect
+                    variant="underline"
+                    value={h.partyId}
+                    onChange={(v) => set("partyId", v)}
+                    options={partyOptions}
+                    placeholder="🔍 Search customer / vendor…"
+                    searchPlaceholder="Type name, NTN or CNIC…"
+                    emptyText="No party matches your search"
+                  />
+                </div>
+              )}
+              {(docType === "SRET" || docType === "PRET") && (
+                <div className="min-w-[200px] flex-1">
+                  <span className={lblCls}>{`Link to ${docType === "SRET" ? "Sales" : "Purchase"} Invoice`}</span>
+                  <SearchSelect
+                    variant="underline"
                     value={h.linkedInvoiceId}
                     onChange={(v) => set("linkedInvoiceId", v)}
                     options={invoiceOptions}
@@ -349,71 +361,82 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                   />
                 </div>
               )}
-
-              <Field label="Date"><input type="date" className={inputCls} value={h.date} onChange={(e) => set("date", e.target.value)} /></Field>
-              <Field label="Warehouse"><select className={inputCls} value={h.warehouseId} onChange={(e) => set("warehouseId", e.target.value)}>
-                <option value="">—</option>{(whData?.rows ?? []).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
-              </select></Field>
-              <Field label="Salesman"><select className={inputCls} value={h.salesmanId} onChange={(e) => set("salesmanId", e.target.value)}>
-                <option value="">—</option>{(smData?.rows ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-              </select></Field>
-            </div>
-
-
-            {/* ---- Buyer identity block: editable for Walk-in, read-only otherwise ---- */}
-            <div className={`rounded-xl border p-3 ${isWalkin ? "border-amber-300 bg-amber-50/60" : "border-slate-200 bg-slate-50/60"}`}>
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-bold text-slate-800">
-                  {isWalkin ? "🚶 Walk-in Customer — capture details (required for the tax invoice)" : "🪪 Registered Party Details (from customer record)"}
-                </span>
-                {isOnline && <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700">🛒 Online Order</span>}
-                {!isWalkin && party?.salesTaxRegistered && <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">ST Registered</span>}
+              <div className="w-36">
+                <span className={lblCls}>Date</span>
+                <input type="date" className={fldCls} value={h.date} onChange={(e) => set("date", e.target.value)} />
               </div>
-
-              {isWalkin ? (
-                <div className="grid gap-2 sm:grid-cols-5">
-                  <Field label="Name *"><input className={inputCls} placeholder="Buyer name" value={h.walkinName} onChange={(e) => set("walkinName", e.target.value)} /></Field>
-                  <Field label="Contact Person"><input className={inputCls} placeholder="Contact person" value={h.walkinContact} onChange={(e) => set("walkinContact", e.target.value)} /></Field>
-                  <Field label="Contact No."><input className={inputCls} placeholder="03xx-xxxxxxx" value={h.walkinPhone} onChange={(e) => set("walkinPhone", e.target.value)} /></Field>
-                  <Field label="Address"><input className={inputCls} placeholder="Street / area" value={h.walkinAddress} onChange={(e) => set("walkinAddress", e.target.value)} /></Field>
-                  <Field label="City"><input className={inputCls} placeholder="City" value={h.walkinCity} onChange={(e) => set("walkinCity", e.target.value)} /></Field>
-                </div>
-              ) : (
-                <div className="grid gap-2 text-xs sm:grid-cols-5">
-                  <div><span className="block text-[10px] uppercase text-slate-400">Name</span><b className="text-slate-800">{party?.name ?? "—"}</b></div>
-                  <div><span className="block text-[10px] uppercase text-slate-400">Contact Person</span><b className="text-slate-800">{party?.name ?? "—"}</b></div>
-                  <div><span className="block text-[10px] uppercase text-slate-400">Contact No.</span><b className="text-slate-800">{party?.mobile || party?.phone || "—"}</b></div>
-                  <div><span className="block text-[10px] uppercase text-slate-400">Address</span><b className="text-slate-800">{[party?.area, party?.city].filter(Boolean).join(", ") || "—"}</b></div>
-                  <div><span className="block text-[10px] uppercase text-slate-400">City</span><b className="text-slate-800">{party?.city ?? "—"}</b></div>
+              <div className="w-44">
+                <span className={lblCls}>Warehouse</span>
+                <select className={fldCls} value={h.warehouseId} onChange={(e) => set("warehouseId", e.target.value)}>
+                  <option value="">—</option>{(whData?.rows ?? []).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </select>
+              </div>
+              {!isAdj && (
+                <div className="w-40">
+                  <span className={lblCls}>Salesman</span>
+                  <select className={fldCls} value={h.salesmanId} onChange={(e) => set("salesmanId", e.target.value)}>
+                    <option value="">—</option>{(smData?.rows ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                  </select>
                 </div>
               )}
+              <div className="ml-auto pb-0.5">
+                <MultiFileUploader compact label="📎 Files" value={h.documents} onChange={(urls) => setH({ ...h, documents: urls })} />
+              </div>
             </div>
 
-            <MultiFileUploader label="Attached Documents — delivery challan, signed copy, gate pass, scanned approval" value={h.documents} onChange={(urls) => setH({ ...h, documents: urls })} />
-
-            <div className="mt-4 rounded-xl bg-slate-50 p-3">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-bold text-slate-800">Line Items</span>
-                <span className="text-[11px] font-normal text-slate-400">{lines.length} line(s) · click any cell to edit · TAB moves across</span>
+            {/* ---- Walk-in buyer capture (only for walk-in sales; registered-party details are not shown) ---- */}
+            {isWalkin && (
+              <div className="flex flex-wrap items-end gap-x-4 gap-y-1 rounded-lg border border-amber-200 bg-amber-50/60 px-2 py-1.5">
+                <span className="pb-1 text-[11px] font-bold text-amber-800">🚶 Walk-in buyer *</span>
+                <div className="min-w-[150px] flex-1"><span className={lblCls}>Name *</span><input className={fldCls} placeholder="Buyer name" value={h.walkinName} onChange={(e) => set("walkinName", e.target.value)} /></div>
+                <div className="min-w-[140px] flex-1"><span className={lblCls}>Contact Person</span><input className={fldCls} placeholder="Contact person" value={h.walkinContact} onChange={(e) => set("walkinContact", e.target.value)} /></div>
+                <div className="min-w-[130px] flex-1"><span className={lblCls}>Contact No.</span><input className={fldCls} placeholder="03xx-xxxxxxx" value={h.walkinPhone} onChange={(e) => set("walkinPhone", e.target.value)} /></div>
+                <div className="min-w-[150px] flex-1"><span className={lblCls}>Address</span><input className={fldCls} placeholder="Street / area" value={h.walkinAddress} onChange={(e) => set("walkinAddress", e.target.value)} /></div>
+                <div className="min-w-[110px] flex-1"><span className={lblCls}>City</span><input className={fldCls} placeholder="City" value={h.walkinCity} onChange={(e) => set("walkinCity", e.target.value)} /></div>
               </div>
-              <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-                <table className="w-full min-w-[1180px] text-sm">
-                  <thead>
-                    <tr className="bg-slate-50 text-left text-[10px] uppercase tracking-wide text-slate-500">
-                      <th className="px-2 py-2 font-semibold" style={{width:34}}>#</th>
-                      <th className="px-2 py-2 font-semibold" style={{minWidth:230}}>Item *</th>
-                      {isRet && <th className="px-2 py-2 font-semibold" style={{width:112}}>Condition</th>}
-                      <th className="px-2 py-2 font-semibold" style={{width:108}}>Type</th>
-                      <th className="px-2 py-2 font-semibold text-right" style={{width:72}}>Qty</th>
-                      <th className="px-2 py-2 font-semibold text-right" style={{width:100}}>Rate</th>
-                      <th className="px-2 py-2 font-semibold text-right" style={{width:64}}>Disc%</th>
-                      <th className="px-2 py-2 font-semibold text-right" style={{width:70}}>ST %</th>
-                      <th className="px-2 py-2 font-semibold text-right" style={{width:92}}>ST Amt</th>
-                      <th className="px-2 py-2 font-semibold" style={{width:118}}>AIT §153</th>
-                      <th className="px-2 py-2 font-semibold text-right" style={{width:72}}>AIT %</th>
-                      <th className="px-2 py-2 font-semibold text-right" style={{width:84}}>AIT Amt</th>
-                      <th className="px-2 py-2 font-semibold text-right" style={{width:104}}>Amount</th>
-                      <th className="px-2 py-2" style={{width:34}} />
+            )}
+
+            {/* ---- Line items (scrolls inside; about 4 rows visible) ---- */}
+            <div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pb-1">
+                <span className="text-xs font-bold text-slate-800">{isAdj ? "Adjustment Lines" : "Line Items"}</span>
+                <span className="text-[11px] text-slate-400">{lines.length} line(s) · click a cell to edit · TAB moves across</span>
+                {itemsError && (
+                  <span className="text-[11px] font-semibold text-rose-600">
+                    ⚠ Items could not be loaded ({itemsError}){" "}
+                    <button type="button" className="underline" onClick={() => reloadItems()}>Retry</button>
+                  </span>
+                )}
+                {!itemsLoading && !itemsError && (itemData?.items.length ?? 0) === 0 && (
+                  <span className="text-[11px] font-semibold text-amber-700">No items in catalog — add items from the Items page first</span>
+                )}
+                {isAdj && <span className="text-[11px] text-slate-400">Stock In adds quantity, Stock Out reduces it</span>}
+                <button
+                  type="button"
+                  onClick={() => setLines([...lines, { itemId: null, description: "", qty: 1, unit: "PCS", rate: 0, discountPct: 0, returnCondition: "normal", itemType: "goods", taxExempt: isAdj, adjDirection: "in", aitSection: isAdj ? "none" : "" }])}
+                  className="ml-auto rounded-md border border-dashed border-indigo-300 px-2 py-1 text-[11px] font-bold text-indigo-600 hover:bg-indigo-50">
+                  + Add line
+                </button>
+              </div>
+              <div className="max-h-[150px] overflow-auto rounded-lg border border-slate-200 bg-white">
+                <table className="w-full min-w-[1180px] text-[13px]">
+                  <thead className="sticky top-0 z-10 bg-slate-50 shadow-[0_1px_0_0_rgb(226_232_240)]">
+                    <tr className="text-left text-[10px] uppercase tracking-wide text-slate-500">
+                      <th className="px-1.5 py-1 font-semibold" style={{ width: 34 }}>#</th>
+                      <th className="px-1.5 py-1 font-semibold" style={{ minWidth: 230 }}>Item *</th>
+                      {isRet && <th className="px-1.5 py-1 font-semibold" style={{ width: 112 }}>Condition</th>}
+                      {isAdj && <th className="px-1.5 py-1 font-semibold" style={{ width: 128 }}>Adjustment</th>}
+                      {!isAdj && <th className="px-1.5 py-1 font-semibold" style={{ width: 108 }}>Type</th>}
+                      <th className="px-1.5 py-1 font-semibold text-right" style={{ width: 72 }}>Qty</th>
+                      <th className="px-1.5 py-1 font-semibold text-right" style={{ width: 100 }}>Rate</th>
+                      {!isAdj && <th className="px-1.5 py-1 font-semibold text-right" style={{ width: 64 }}>Disc%</th>}
+                      {!isAdj && <th className="px-1.5 py-1 font-semibold text-right" style={{ width: 70 }}>ST %</th>}
+                      {!isAdj && <th className="px-1.5 py-1 font-semibold text-right" style={{ width: 92 }}>ST Amt</th>}
+                      {!isAdj && <th className="px-1.5 py-1 font-semibold" style={{ width: 118 }}>AIT §153</th>}
+                      {!isAdj && <th className="px-1.5 py-1 font-semibold text-right" style={{ width: 72 }}>AIT %</th>}
+                      {!isAdj && <th className="px-1.5 py-1 font-semibold text-right" style={{ width: 84 }}>AIT Amt</th>}
+                      <th className="px-1.5 py-1 font-semibold text-right" style={{ width: 104 }}>Amount</th>
+                      <th className="px-1.5 py-1" style={{ width: 30 }} />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -424,128 +447,174 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                       const num2 = (n: number) => (n ? money(n) : "—");
                       return (
                         <tr key={i} className="hover:bg-indigo-50/30">
-                          <td className="px-2 py-1 text-center text-[11px] text-slate-400">{i + 1}</td>
-                          <td className="px-1 py-1">
+                          <td className="px-1.5 py-0.5 text-center text-[11px] text-slate-400">{i + 1}</td>
+                          <td className="px-1 py-0.5">
                             <SearchSelect
+                              variant="underline"
+                              disabled={itemsLoading}
                               value={l.itemId ?? ""}
                               onChange={(v) => {
                                 const it = (itemData?.items ?? []).find((x) => String(x.id) === v);
-                                patch({ itemId: it ? it.id : null, description: it ? `${it.code} — ${it.name}` : l.description, rate: l.rate || (it ? Number(isPurchase ? it.costPrice : it.salePrice) : 0) });
+                                patch({ itemId: it ? it.id : null, description: it ? `${it.code} — ${it.name}` : l.description, rate: l.rate || (it ? Number(isPurchase || isAdj ? it.costPrice : it.salePrice) : 0) });
                               }}
                               options={itemOptions}
-                              placeholder="🔍 Search item…"
+                              placeholder={itemsLoading ? "Loading items…" : "🔍 Search item…"}
                               searchPlaceholder="Type code / name / brand…"
-                              emptyText="No item matches"
+                              emptyText={itemsError ? "Items failed to load — use Retry above" : "No item matches"}
                             />
                           </td>
                           {isRet && (
-                            <td className="px-1 py-1">
-                              <select className={`${inputCls} text-[13px]`} value={l.returnCondition || "normal"} onChange={(e) => patch({ returnCondition: e.target.value })}>
+                            <td className="px-1 py-0.5">
+                              <select className={cellCls} value={l.returnCondition || "normal"} onChange={(e) => patch({ returnCondition: e.target.value })}>
                                 <option value="normal">😇 Normal</option>
                                 <option value="damaged">⚠️ Damaged</option>
                                 <option value="broken">💔 Broken</option>
                               </select>
                             </td>
                           )}
-                          <td className="px-1 py-1">
-                            <select className={`${inputCls} text-[13px]`} value={l.itemType || "goods"} onChange={(e) => patch({ itemType: e.target.value })}>
-                              <option value="goods">📦 Goods</option>
-                              <option value="services">🛠️ Services</option>
-                            </select>
+                          {isAdj && (
+                            <td className="px-1 py-0.5">
+                              <select className={cellCls} value={l.adjDirection === "out" ? "out" : "in"} onChange={(e) => patch({ adjDirection: e.target.value })}>
+                                <option value="in">➕ Stock In</option>
+                                <option value="out">➖ Stock Out</option>
+                              </select>
+                            </td>
+                          )}
+                          {!isAdj && (
+                            <td className="px-1 py-0.5">
+                              <select className={cellCls} value={l.itemType || "goods"} onChange={(e) => patch({ itemType: e.target.value })}>
+                                <option value="goods">📦 Goods</option>
+                                <option value="services">🛠️ Services</option>
+                              </select>
+                            </td>
+                          )}
+                          <td className="px-1 py-0.5">
+                            <input type="number" min={0} className={cellNumCls} value={l.qty} onChange={(e) => patch({ qty: Number(e.target.value) })} />
                           </td>
-                          <td className="px-1 py-1">
-                            <input type="number" min={0} className={`${inputCls} text-right`} value={l.qty} onChange={(e) => patch({ qty: Number(e.target.value) })} />
+                          <td className="px-1 py-0.5">
+                            <input type="number" min={0} step="0.01" className={cellNumCls} value={l.rate} onChange={(e) => patch({ rate: Number(e.target.value) })} />
                           </td>
-                          <td className="px-1 py-1">
-                            <input type="number" min={0} step="0.01" className={`${inputCls} text-right`} value={l.rate} onChange={(e) => patch({ rate: Number(e.target.value) })} />
+                          {!isAdj && (
+                            <td className="px-1 py-0.5">
+                              <input type="number" min={0} max={100} className={cellNumCls} value={l.discountPct ?? 0} onChange={(e) => patch({ discountPct: Number(e.target.value) })} />
+                            </td>
+                          )}
+                          {!isAdj && (
+                            <td className="px-1 py-0.5">
+                              <input type="number" min={0} step="0.01" className={cellNumCls} placeholder={String(globalRate)} value={l.salesTaxRate ?? ""} onChange={(e) => patch({ salesTaxRate: e.target.value === "" ? undefined : Number(e.target.value) })} />
+                            </td>
+                          )}
+                          {!isAdj && <td className="px-1.5 py-0.5 text-right text-[13px] text-amber-700">{num2(Math.round(lineCalc[i]?.st ?? 0))}</td>}
+                          {!isAdj && (
+                            <td className="px-1 py-0.5">
+                              <select className={cellCls} value={l.aitSection ?? ""} onChange={(e) => patch({ aitSection: e.target.value })}>
+                                <option value="">Auto</option>
+                                <option value="goods">153(a)</option>
+                                <option value="services">153(b)</option>
+                                <option value="contract">153(c)</option>
+                                <option value="none">None</option>
+                              </select>
+                            </td>
+                          )}
+                          {!isAdj && (
+                            <td className="px-1 py-0.5">
+                              <input type="number" min={0} step="0.01" className={cellNumCls} placeholder="auto" value={l.aitRate ?? ""} onChange={(e) => patch({ aitRate: e.target.value === "" ? undefined : Number(e.target.value) })} />
+                            </td>
+                          )}
+                          {!isAdj && <td className="px-1.5 py-0.5 text-right text-[13px] font-semibold text-rose-700">{num2(Math.round(lineCalc[i]?.ait ?? 0))}</td>}
+                          <td className="px-1.5 py-0.5 text-right text-[13px]">
+                            {isAdj
+                              ? <span className={`font-bold ${l.adjDirection === "out" ? "text-rose-600" : "text-emerald-600"}`}>{l.adjDirection === "out" ? "−" : "+"}{money(g)}</span>
+                              : <b>{money(amt)}</b>}
                           </td>
-                          <td className="px-1 py-1">
-                            <input type="number" min={0} max={100} className={`${inputCls} text-right`} value={l.discountPct ?? 0} onChange={(e) => patch({ discountPct: Number(e.target.value) })} />
-                          </td>
-                          <td className="px-1 py-1">
-                            <input type="number" min={0} step="0.01" className={`${inputCls} text-right`} placeholder={String(globalRate)} value={l.salesTaxRate ?? ""} onChange={(e) => patch({ salesTaxRate: e.target.value === "" ? undefined : Number(e.target.value) })} />
-                          </td>
-                          <td className="px-1 py-1 text-right text-[13px] text-amber-700">{num2(Math.round(lineCalc[i]?.st ?? 0))}</td>
-                          <td className="px-1 py-1">
-                            <select className={`${inputCls} text-[13px]`} value={l.aitSection ?? ""} onChange={(e) => patch({ aitSection: e.target.value })}>
-                              <option value="">Auto</option>
-                              <option value="goods">153(a)</option>
-                              <option value="services">153(b)</option>
-                              <option value="contract">153(c)</option>
-                              <option value="none">None</option>
-                            </select>
-                          </td>
-                          <td className="px-1 py-1">
-                            <input type="number" min={0} step="0.01" className={`${inputCls} text-right`} placeholder="auto" value={l.aitRate ?? ""} onChange={(e) => patch({ aitRate: e.target.value === "" ? undefined : Number(e.target.value) })} />
-                          </td>
-                          <td className="px-1 py-1 text-right text-[13px] font-semibold text-rose-700">{num2(Math.round(lineCalc[i]?.ait ?? 0))}</td>
-                          <td className="px-1 py-1 text-right text-[13px] font-bold">{money(amt)}</td>
-                          <td className="px-1 py-1 text-center">
-                            <button title="Remove line" className="font-bold text-rose-500 hover:text-rose-700" onClick={() => setLines(lines.filter((_, x) => x !== i))}>✕</button>
+                          <td className="px-1 py-0.5 text-center">
+                            <button type="button" title="Remove line" className="font-bold text-rose-500 hover:text-rose-700" onClick={() => setLines(lines.filter((_, x) => x !== i))}>✕</button>
                           </td>
                         </tr>
                       );
                     })}
-                    <tr className="bg-slate-50/70">
-                      <td colSpan={isRet ? 14 : 13} className="p-2">
-                        <button onClick={() => setLines([...lines, { itemId: null, description: "", qty: 1, unit: "PCS", rate: 0, discountPct: 0, returnCondition: "normal", itemType: "goods", taxExempt: false }])}
-                          className="rounded-lg border border-dashed border-indigo-300 px-3 py-1.5 text-xs font-bold text-indigo-600 hover:bg-indigo-50">
-                          + Add line
-                        </button>
-                      </td>
-                    </tr>
                   </tbody>
                 </table>
-              </div>
-            </div>
-            {/* 🇵🇰 Pakistan tax block — per-line taxes are set on each row below */}
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3">
-              <div className="mb-1 text-sm font-bold text-emerald-900">🇵🇰 Pakistan Taxes — Sales Tax Act 1990 · Income Tax Ord. s.153</div>
-              <p className="mb-2 text-[11px] text-emerald-800">
-                Sales Tax %, Item Type, Exempt and <b>AIT u/s 153</b> are set <b>per line item</b> in the grid below
-                (so goods and services can be taxed differently on one invoice). The fields here only set the
-                <b> default rate</b> applied to new lines and the counterparty&apos;s filer status.
-              </p>
-              <div className="grid gap-3 sm:grid-cols-3">
-                <Field label={`Default Sales Tax % (std ${tax?.salesTaxRate ?? 18})`}><input type="number" step="0.01" className={inputCls} placeholder={`Default ${tax?.salesTaxRate ?? 18}`} value={h.salesTaxRate} onChange={(e) => set("salesTaxRate", e.target.value)} /></Field>
-                <Field label={`Buyer Filer Status (auto: ${FILER_BADGE[filer] ?? filer})`}><select className={inputCls} value={h.buyerFilerStatus} onChange={(e) => set("buyerFilerStatus", e.target.value)}>
-                  <option value="">Auto from party</option>
-                  <option value="filer">Filer (ATL)</option>
-                  <option value="late_filer">Late Filer</option>
-                  <option value="non_filer">Non-Filer</option>
-                </select></Field>
-                <Field label="Further Tax (automatic)"><input className={inputCls} readOnly disabled value={ftAllowed && !h.taxExempt ? `${tax?.furtherTaxRate ?? 4}% u/s 3(1A) applies — buyer unregistered` : "Not applicable — buyer registered / exempt"} /></Field>
+                {lines.length === 0 && <div className="py-3 text-center text-xs text-slate-400">No lines yet — click “+ Add line”</div>}
               </div>
             </div>
 
-            <div className="mt-3 grid gap-3 sm:grid-cols-4">
-              <Field label="Discount %"><input type="number" className={inputCls} value={h.discountPct} onChange={(e) => set("discountPct", Number(e.target.value))} /></Field>
-              <Field label="Discount (lump-sum)"><input type="number" className={inputCls} value={h.discountLumpsum} onChange={(e) => set("discountLumpsum", Number(e.target.value))} /></Field>
-              <Field label="Transport Charges"><input type="number" className={inputCls} value={h.transportCharges} onChange={(e) => set("transportCharges", Number(e.target.value))} /></Field>
-              <Field label="Labor Charges"><input type="number" className={inputCls} value={h.laborCharges} onChange={(e) => set("laborCharges", Number(e.target.value))} /></Field>
-              <Field label="Paid Now"><input type="number" className={inputCls} value={h.paidAmount} onChange={(e) => set("paidAmount", Number(e.target.value))} /></Field>
-              <Field label="Payment Mode"><select className={inputCls} value={h.paymentMode} onChange={(e) => set("paymentMode", e.target.value)}>
-                {["cash", "bank", "card", "online", "cheque", "credit"].map((m) => <option key={m} value={m}>{m}</option>)}
-              </select></Field>
-              {(docType === "QUOT") && <Field label="Valid Until"><input type="date" className={inputCls} value={h.validUntil} onChange={(e) => set("validUntil", e.target.value)} /></Field>}
-              <Field label="Notes" span><input className={inputCls} value={h.notes} onChange={(e) => set("notes", e.target.value)} /></Field>
+            {/* ---- Pakistan tax defaults (single compact strip; per-line taxes stay in the grid) ---- */}
+            {!isAdj && (
+              <div className="flex flex-wrap items-end gap-x-4 gap-y-1 rounded-lg bg-emerald-50/70 px-2 py-1.5">
+                <span className="pb-1 text-[11px] font-bold text-emerald-900">🇵🇰 Taxes</span>
+                <div className="w-44">
+                  <span className={lblCls}>{`Default ST % (std ${tax?.salesTaxRate ?? 18})`}</span>
+                  <input type="number" step="0.01" className={fldCls} placeholder={`Default ${tax?.salesTaxRate ?? 18}`} value={h.salesTaxRate} onChange={(e) => set("salesTaxRate", e.target.value)} />
+                </div>
+                <div className="w-44">
+                  <span className={lblCls}>Buyer filer status</span>
+                  <select className={fldCls} value={h.buyerFilerStatus} onChange={(e) => set("buyerFilerStatus", e.target.value)}>
+                    <option value="">{`Auto: ${FILER_BADGE[filer] ?? filer}`}</option>
+                    <option value="filer">Filer (ATL)</option>
+                    <option value="late_filer">Late Filer</option>
+                    <option value="non_filer">Non-Filer</option>
+                  </select>
+                </div>
+                <div className="min-w-[220px] flex-1">
+                  <span className={lblCls}>Further Tax</span>
+                  <div className="border-b border-emerald-200 py-1 text-[12px] leading-5 text-emerald-900">
+                    {ftAllowed && !h.taxExempt ? `${tax?.furtherTaxRate ?? 4}% u/s 3(1A) applies — buyer unregistered` : "Not applicable — buyer registered / exempt"}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ---- Charges / payment / notes strip ---- */}
+            <div className="flex flex-wrap items-end gap-x-4 gap-y-1">
+              {!isAdj && (
+                <>
+                  <div className="w-24"><span className={lblCls}>Discount %</span><input type="number" className={fldCls} value={h.discountPct} onChange={(e) => set("discountPct", Number(e.target.value))} /></div>
+                  <div className="w-32"><span className={lblCls}>Discount (lump-sum)</span><input type="number" className={fldCls} value={h.discountLumpsum} onChange={(e) => set("discountLumpsum", Number(e.target.value))} /></div>
+                  <div className="w-32"><span className={lblCls}>Transport Charges</span><input type="number" className={fldCls} value={h.transportCharges} onChange={(e) => set("transportCharges", Number(e.target.value))} /></div>
+                  <div className="w-32"><span className={lblCls}>Labor Charges</span><input type="number" className={fldCls} value={h.laborCharges} onChange={(e) => set("laborCharges", Number(e.target.value))} /></div>
+                  <div className="w-28"><span className={lblCls}>Paid Now</span><input type="number" className={fldCls} value={h.paidAmount} onChange={(e) => set("paidAmount", Number(e.target.value))} /></div>
+                  <div className="w-32">
+                    <span className={lblCls}>Payment Mode</span>
+                    <select className={fldCls} value={h.paymentMode} onChange={(e) => set("paymentMode", e.target.value)}>
+                      {["cash", "bank", "card", "online", "cheque", "credit"].map((m) => <option key={m} value={m}>{m}</option>)}
+                    </select>
+                  </div>
+                  {docType === "QUOT" && <div className="w-36"><span className={lblCls}>Valid Until</span><input type="date" className={fldCls} value={h.validUntil} onChange={(e) => set("validUntil", e.target.value)} /></div>}
+                </>
+              )}
+              <div className="min-w-[200px] flex-1">
+                <span className={lblCls}>{isAdj ? "Adjustment reason / Notes" : "Notes"}</span>
+                <input className={fldCls} value={h.notes} onChange={(e) => set("notes", e.target.value)} placeholder={isAdj ? "e.g. Physical count 26-12-2026, damaged stock write-off…" : ""} />
+              </div>
             </div>
-            <div className="mt-3 rounded-xl bg-indigo-50 p-3 text-sm">
-              <div className="flex flex-wrap justify-end gap-x-4 gap-y-1">
-                <span>Subtotal <b>Rs {money(Math.round((afterPct + h.transportCharges + h.laborCharges) * 100) / 100)}</b></span>
-                <span className="text-slate-600">📦 Goods ST <b>Rs {money(goodsTax)}</b></span>
-                <span className="text-slate-600">🛠️ Services ({money(svcTotal)}) ST <b>Rs {money(svcTax)}</b></span>
-                <span>Sales Tax total <b>Rs {money(Math.round(salesTax * 100) / 100)}</b></span>
-                <span>Further Tax ({ftRate}%) <b>Rs {money(furtherTax)}</b></span>
-              </div>
-              <div className="mt-1 flex flex-wrap items-center justify-end gap-x-4 gap-y-1 border-t border-indigo-200 pt-2">
-                <span>Grand Total <b className="text-lg text-indigo-700">Rs {money(Math.round(grand * 100) / 100)}</b></span>
-                <span>Less AIT {aitSection} ({aitR}%, {FILER_BADGE[filer] ?? filer}) <b className="text-rose-600">−Rs {money(aitAmt)}</b></span>
-                <span>Net Payable <b className="text-lg text-emerald-700">Rs {money(netPayable)}</b></span>
-              </div>
+
+            {/* ---- Totals strip ---- */}
+            <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-0.5 rounded-lg bg-indigo-50 px-3 py-1.5 text-xs">
+              {isAdj ? (
+                <>
+                  <span>➕ Stock In <b>Rs {money(adjInTotal)}</b></span>
+                  <span className="text-rose-600">➖ Stock Out <b>Rs {money(adjOutTotal)}</b></span>
+                  <span className="text-[13px]">Net Adjustment <b className={grand < 0 ? "text-rose-600" : grand > 0 ? "text-emerald-700" : "text-slate-800"}>Rs {money(grand)}</b></span>
+                </>
+              ) : (
+                <>
+                  <span>Subtotal <b>Rs {money(Math.round((afterPct + h.transportCharges + h.laborCharges) * 100) / 100)}</b></span>
+                  <span className="text-slate-600">📦 Goods ST <b>Rs {money(goodsTax)}</b></span>
+                  <span className="text-slate-600">🛠️ Services ({money(svcTotal)}) ST <b>Rs {money(svcTax)}</b></span>
+                  <span>Sales Tax <b>Rs {money(Math.round(salesTax * 100) / 100)}</b></span>
+                  <span>Further Tax ({ftRate}%) <b>Rs {money(furtherTax)}</b></span>
+                  <span>Grand Total <b className="text-[13px] text-indigo-700">Rs {money(Math.round(grand * 100) / 100)}</b></span>
+                  <span>Less AIT {aitSection} ({aitR}%) <b className="text-rose-600">−Rs {money(aitAmt)}</b></span>
+                  <span>Net Payable <b className="text-[13px] text-emerald-700">Rs {money(netPayable)}</b></span>
+                </>
+              )}
             </div>
           </div>
-          <div className="mt-3 flex justify-end gap-2"><Btn tone="ghost" onClick={() => setShow(false)}>Cancel</Btn><Btn tone="success" onClick={save}>💾 Save &amp; Post</Btn></div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Btn small tone="ghost" onClick={() => setShow(false)}>Cancel</Btn>
+            <Btn small tone="success" onClick={save}>{isAdj ? "💾 Post Adjustment" : "💾 Save & Post"}</Btn>
+          </div>
         </Modal>
       )}
 
@@ -615,7 +684,7 @@ function DocumentPrint({
     const gross = Number(l.qty) * Number(l.rate);
     const discPct = Number(l.discountPct ?? 0);
     const discAmt = Number(l.discountAmt ?? 0) || Math.round(((gross * discPct) / 100) * 100) / 100;
-    return { gross: r2(gross), discPct, discAmt: r2(discAmt), net: Number(l.amount) };
+    return { gross: r2(gross), discPct, discAmt: r2(discAmt), net: l.adjDirection === "out" ? -Number(l.amount) : Number(l.amount) };
   };
   const calc = lines.map(row);
   const showST = lines.some((l) => !l.taxExempt && Number(l.salesTax ?? 0) > 0);
@@ -764,7 +833,7 @@ function DocumentPrint({
         <div className={`mt-1 flex items-center justify-between border-2 border-slate-900 px-2 py-1 font-extrabold`}>
           <span>Grand Total :</span><span>{money(grand)}</span>
         </div>
-        <div className="mt-0.5 text-right text-[10px] italic">{amountInWords(grand).toUpperCase()} ONLY</div>
+        <div className="mt-0.5 text-right text-[10px] italic">{grand < 0 ? "LESS " : ""}{amountInWords(Math.abs(grand)).toUpperCase()} ONLY</div>
       </div>
 
       {/* ---- Footer: posted by + signature ---- */}

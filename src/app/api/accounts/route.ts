@@ -8,6 +8,8 @@ import { num } from "@/lib/utils";
 import { audit } from "@/lib/posting";
 import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
