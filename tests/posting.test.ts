@@ -74,3 +74,21 @@ test("non-adjustment totals ignore adjDirection and still clamp at zero", async 
   );
   assert.equal(clamped.grandTotal, 0);
 });
+
+test("quotations and orders post no financial voucher (non-financial documents)", async () => {
+  process.env.DATABASE_URL ??= "postgresql://user:password@127.0.0.1:5432/test";
+  const { postFinancialVoucher } = await import("../src/lib/posting");
+  const explodingExecutor = {
+    transaction: async () => { throw new Error("executor must not be used for non-financial documents"); },
+  };
+  for (const docType of ["QUOT", "SO", "PO"]) {
+    await postFinancialVoucher(
+      {
+        docId: 1, docType, docNo: "TEST-1", date: "2026-12-26", partyId: 1,
+        grandTotal: 1000, paidAmount: 0, paymentMode: "credit", salesTax: 0,
+        createdBy: null, companyId: 1, branchId: 1, currencyId: null,
+      },
+      explodingExecutor as never,
+    );
+  }
+});
