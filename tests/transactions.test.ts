@@ -169,3 +169,20 @@ test("concurrent document number allocation remains unique through the transacti
   assert.equal(fake.sequence()?.lastNo, 8);
   assert.ok(numbers.every((no) => /^INV-2026-12-\d{4}$/.test(no)));
 });
+
+test("stock adjustment posting routes each line to qtyIn or qtyOut by its own direction", async () => {
+  const { postStock } = await import("../src/lib/posting");
+  const fake = createStockExecutor(99);
+  const lines = [
+    { itemId: 1, qty: 4, rate: 100, adjDirection: "in" },
+    { itemId: 2, qty: 3, rate: 200, adjDirection: "out" },
+    { itemId: 3, qty: 1, rate: 50 },
+  ];
+
+  // Global direction is "in" for ADJ; per-line direction must win for the "out" line.
+  await postStock(20, "ADJ", "2026-12-26", null, lines, "in", "adjustment", null, null, fake.executor);
+  const rows = fake.committed() as Array<{ itemId: number; qtyIn: string; qtyOut: string }>;
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map((r) => [r.qtyIn, r.qtyOut]), [["4", "0"], ["0", "3"], ["1", "0"]]);
+  assert.deepEqual(rows.map((r) => r.itemId), [1, 2, 3]);
+});

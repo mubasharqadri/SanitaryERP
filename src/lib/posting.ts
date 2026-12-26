@@ -73,6 +73,8 @@ export type DocLineInput = {
   discountPct?: number; returnCondition?: string;
   itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; furtherTaxRate?: number | string;
   aitSection?: string; aitRate?: number | string;
+  /** Stock-adjustment lines only: 'in' adds stock, 'out' reduces it (qty stays positive). */
+  adjDirection?: string;
 };
 
 /** A single line's own tax + its own AIT withholding (goods vs services vs contract). */
@@ -112,8 +114,10 @@ export function computeLineTax(l: DocLineInput, opts: {
     : (rawRate !== undefined && rawRate !== null && rawRate !== "" ? num(rawRate) : scheduled);
   const aitAmount = round2((taxable * aitRate) / 100);
 
+  const adjDirection = l.adjDirection === "out" ? "out" : "in";
   return {
-    discountAmt, amount: taxable, itemType: l.itemType === "services" ? "services" : "goods",
+    discountAmt, amount: taxable, adjDirection, signedAmount: adjDirection === "out" ? -taxable : taxable,
+    itemType: l.itemType === "services" ? "services" : "goods",
     salesTaxRate: stRate, salesTax, furtherTaxRate: ftRate, furtherTax, taxExempt: exempt,
     aitSection: section as string, aitRate, aitAmount,
     lineTotal: round2(taxable + salesTax + furtherTax),
@@ -129,6 +133,8 @@ export function computeTotals(lines: DocLineInput[], opts: {
   aitServicesFiler?: number | string; aitServicesLate?: number | string; aitServicesNon?: number | string;
   aitContractFiler?: number | string; aitContractLate?: number | string; aitContractNon?: number | string;
   transport?: number; labor?: number;
+  /** ADJ notes: line amounts are signed by adjDirection and the grand total may go negative. */
+  allowNegativeGrand?: boolean;
 }) {
   const ctx = {
     defaultRate: num(opts.defaultSalesTaxRate ?? 18),
@@ -142,10 +148,11 @@ export function computeTotals(lines: DocLineInput[], opts: {
     aitServicesFiler: opts.aitServicesFiler ?? 0, aitServicesLate: opts.aitServicesLate ?? 0, aitServicesNon: opts.aitServicesNon ?? 0,
     aitContractFiler: opts.aitContractFiler ?? 0, aitContractLate: opts.aitContractLate ?? 0, aitContractNon: opts.aitContractNon ?? 0,
   };
+  const signed = opts.allowNegativeGrand === true;
   let subtotal = 0, salesTax = 0, furtherTax = 0, aitAmount = 0;
   const computed = lines.map((l) => {
     const t = computeLineTax(l, ctx);
-    subtotal += t.amount;
+    subtotal += signed ? t.signedAmount : t.amount;
     salesTax += t.salesTax;
     furtherTax += t.furtherTax;
     aitAmount += t.aitAmount;
@@ -160,8 +167,8 @@ export function computeTotals(lines: DocLineInput[], opts: {
     salesTax: round2(salesTax),
     furtherTax: round2(furtherTax),
     aitAmount: round2(aitAmount),
-    netPayable: round2(Math.max(0, round2(grand) - round2(aitAmount))),
-    grandTotal: round2(Math.max(0, grand)),
+    netPayable: round2(signed ? round2(grand) - round2(aitAmount) : Math.max(0, round2(grand) - round2(aitAmount))),
+    grandTotal: round2(signed ? grand : Math.max(0, grand)),
   };
 }
 
@@ -187,7 +194,7 @@ export async function postStock(
   docType: string,
   dateStr: string,
   warehouseId: number | null,
-  lines: Array<{ itemId?: number | null; qty: number; rate: number; returnCondition?: string }>,
+  lines: Array<{ itemId?: number | null; qty: number; rate: number; returnCondition?: string; adjDirection?: string }>,
   direction: "in" | "out" | "none",
   narration: string,
   companyId: number | null = null,
@@ -202,7 +209,9 @@ export async function postStock(
       // Damaged/broken sales returns ARE recorded at their real quantity so the ledger and the
       // damaged/broken report stay visible, but stockMap() excludes them from SALEABLE stock
       // (normal → back on the shelf, damaged → returnable to vendor, broken → written off as loss).
-      const finalQtyIn = direction === "in" ? String(l.qty) : "0";
+      // Stock-adjustment (ADJ) lines carry their own direction: 'in' → qtyIn, 'out' → qtyOut.
+      const lineDir = docType === "ADJ" ? (l.adjDirection === "out" ? "out" : "in") : direction;
+      const finalQtyIn = lineDir === "in" ? String(l.qty) : "0";
 
       await tx.insert(stockLedger).values({
         date: dateStr,
@@ -211,7 +220,7 @@ export async function postStock(
         companyId,
         branchId,
         qtyIn: finalQtyIn,
-        qtyOut: direction === "out" ? String(l.qty) : "0",
+        qtyOut: lineDir === "out" ? String(l.qty) : "0",
         rate: String(l.rate),
         docType,
         documentId: docId,
@@ -274,22 +283,26 @@ export async function postFinancialVoucher(opts: {
       if (!requiredAitAccount) throw new Error("Missing required AIT system account (1310 or 2200)");
     }
 
-    // Adjustment Invoice: stock quantity re-valued at cost → Dr Inventory / Cr Inventory Adjustment
+    // Stock adjustment note: signed net value (stock-in minus stock-out at adjustment rates).
+    // Net positive → Dr Inventory / Cr Adjustment; net negative → Dr Adjustment / Cr Inventory.
+    // ADJ carries no sales tax / AIT (enforced at the API), so grandTotal here is the pure stock value.
     if (isAdj) {
       const invId = await accountIdByCode("1200", tx);
       const adjId = (await accountIdByCode("5600", tx)) ?? invId;
       if (!invId || !adjId) throw new Error("Missing required system account: 1200 or 5600");
-      if (grandTotal <= 0) return;
+      if (grandTotal === 0) return;
+      const amt = String(round2(Math.abs(grandTotal)));
       const aNo = await nextVoucherNo("JV", date, tx);
       const av = await tx.insert(vouchers).values({
         voucherType: "JV", voucherNo: aNo, date,
         narration: `Inventory adjustment ${docNo}`,
         partyId, documentId: docId, companyId, branchId, currencyId, createdBy,
-        totalDebit: String(grandTotal), totalCredit: String(grandTotal),
+        totalDebit: amt, totalCredit: amt,
       }).returning();
+      const inLines = grandTotal > 0;
       await tx.insert(voucherLines).values([
-        { voucherId: av[0].id, accountId: invId, debit: String(grandTotal), credit: "0", narration: `Stock adjusted in ${docNo}`, partyId },
-        { voucherId: av[0].id, accountId: adjId, debit: "0", credit: String(grandTotal), narration: `Inventory adjustment ${docNo}`, partyId },
+        { voucherId: av[0].id, accountId: inLines ? invId : adjId, debit: amt, credit: "0", narration: inLines ? `Stock adjusted in ${docNo}` : `Stock adjusted out ${docNo}`, partyId },
+        { voucherId: av[0].id, accountId: inLines ? adjId : invId, debit: "0", credit: amt, narration: `Inventory adjustment ${docNo}`, partyId },
       ]);
       return;
     }

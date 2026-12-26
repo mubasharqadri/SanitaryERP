@@ -9,15 +9,25 @@ import { clearLoginFailures, loginRateLimit, recordLoginFailure } from "@/lib/ra
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
-  await ensureSeed();
   const url = new URL(req.url);
   if (url.searchParams.get("options") === "1") {
-    const companyRows = await db.select({ id: companies.id, name: companies.name, isDefault: companies.isDefault })
-      .from(companies).orderBy(companies.name);
-    const branchRows = await db.select({ id: branches.id, companyId: branches.companyId, code: branches.code, name: branches.name, isHeadOffice: branches.isHeadOffice })
-      .from(branches).where(eq(branches.active, true)).orderBy(branches.name);
-    return NextResponse.json({ companies: companyRows, branches: branchRows });
+    // Public pre-login lookup: must not depend on seeding (a fresh database
+    // without SEED_* passwords used to fail here and break the login page
+    // before the user could even try to sign in).
+    try {
+      const companyRows = await db.select({ id: companies.id, name: companies.name, isDefault: companies.isDefault })
+        .from(companies).orderBy(companies.name);
+      const branchRows = await db.select({ id: branches.id, companyId: branches.companyId, code: branches.code, name: branches.name, isHeadOffice: branches.isHeadOffice })
+        .from(branches).where(eq(branches.active, true)).orderBy(branches.name);
+      return NextResponse.json({ companies: companyRows, branches: branchRows });
+    } catch {
+      return NextResponse.json(
+        { error: "Company and branch list is unavailable right now. Please try again in a moment." },
+        { status: 503 },
+      );
+    }
   }
+  await ensureSeed();
 
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ user: null }, { status: 401 });
@@ -32,7 +42,14 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
-  await ensureSeed();
+  try {
+    await ensureSeed();
+  } catch {
+    return NextResponse.json(
+      { error: "Server database is not ready yet. Check DATABASE_URL (and SEED_ADMIN_PASSWORD / SEED_CASHIER_PASSWORD on a new database), then try again." },
+      { status: 503 },
+    );
+  }
   const body = await req.json().catch(() => ({}));
   if (body.action === "logout") {
     const res = NextResponse.json({ ok: true });

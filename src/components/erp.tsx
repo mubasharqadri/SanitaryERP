@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
+import { createPortal } from "react-dom";
 
 export async function api<T = unknown>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, { ...opts, headers: { "Content-Type": "application/json", ...(opts?.headers ?? {}) } });
@@ -137,6 +138,7 @@ export function SearchSelect({
   searchPlaceholder = "Type to search…",
   disabled = false,
   emptyText = "No matches found",
+  variant = "boxed",
 }: {
   value: string | number;
   onChange: (v: string) => void;
@@ -145,20 +147,25 @@ export function SearchSelect({
   searchPlaceholder?: string;
   disabled?: boolean;
   emptyText?: string;
+  /** "underline" renders a borderless field with only a bottom line (compact document editors). */
+  variant?: "boxed" | "underline";
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [pos, setPos] = useState<{ left: number; width: number; openUp: boolean; top: number; bottom: number } | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const selected = options.find((o) => String(o.value) === String(value));
 
   useEffect(() => {
     function onDocClick(e: MouseEvent) {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-        setQuery("");
-      }
+      const t = e.target as Node;
+      // The panel is portaled to <body>, so it must count as "inside" too.
+      if (wrapRef.current?.contains(t) || panelRef.current?.contains(t)) return;
+      setOpen(false);
+      setQuery("");
     }
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") {
@@ -174,11 +181,32 @@ export function SearchSelect({
     };
   }, []);
 
+  // Position the portaled panel under the trigger (or above it when there is
+  // no room below), following scroll/resize so it never gets clipped by an
+  // overflow container — the old in-place panel was cut off inside tables.
+  const place = useCallback(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const width = Math.min(Math.max(r.width, 280), window.innerWidth - 16);
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8));
+    const panelH = 300;
+    const openUp = window.innerHeight - r.bottom < panelH + 8 && r.top > panelH + 8;
+    setPos({ left, width, openUp, top: r.bottom + 4, bottom: window.innerHeight - r.top + 4 });
+  }, []);
+
   useEffect(() => {
     if (!open) return;
+    place();
     const t = setTimeout(() => inputRef.current?.focus(), 30);
-    return () => clearTimeout(t);
-  }, [open]);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open, place]);
 
   const q = query.trim().toLowerCase();
   const filtered = q
@@ -186,27 +214,38 @@ export function SearchSelect({
     : options;
   const visible = filtered.slice(0, 500);
 
+  const btnCls = variant === "underline"
+    ? "flex w-full items-center justify-between gap-2 border-0 border-b border-slate-300 bg-transparent px-1 py-1 text-[13px] leading-5 text-slate-900 outline-none hover:border-slate-400 focus:border-indigo-600"
+    : `${inputCls} flex items-center justify-between gap-2 text-left`;
+
   return (
     <div className="relative" ref={wrapRef}>
       <button
         type="button"
         disabled={disabled}
-        onClick={() => { setQuery(""); setOpen((o) => !o); }}
-        className={`${inputCls} flex items-center justify-between gap-2 text-left ${disabled ? "opacity-60" : "cursor-pointer"}`}>
+        onClick={() => { setQuery(""); if (!open) place(); setOpen((o) => !o); }}
+        className={`${btnCls} ${disabled ? "opacity-60" : "cursor-pointer"}`}>
         <span className={`truncate ${selected ? "text-slate-900" : "text-slate-400"}`}>
           {selected?.label ?? placeholder}
         </span>
         <span className="shrink-0 text-[10px] text-slate-400">{open ? "▲" : "▼"}</span>
       </button>
 
-      {open && !disabled && (
-        <div className="absolute left-0 right-0 z-[70] mt-1 rounded-xl border border-slate-300 bg-white p-2 shadow-2xl">
+      {open && !disabled && pos && createPortal(
+        <div
+          ref={panelRef}
+          className="rounded-xl border border-slate-300 bg-white p-2 shadow-2xl"
+          style={{
+            position: "fixed", zIndex: 80, left: pos.left, width: pos.width,
+            ...(pos.openUp ? { bottom: pos.bottom } : { top: pos.top }),
+          }}
+        >
           <input
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={searchPlaceholder}
-            className="mb-2 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+            className="mb-2 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-[13px] outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
           />
           <div className="max-h-56 overflow-y-auto">
             {visible.length === 0 && <div className="px-2 py-3 text-center text-xs text-slate-400">{emptyText}</div>}
@@ -227,7 +266,8 @@ export function SearchSelect({
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
@@ -535,11 +575,14 @@ export function MultiFileUploader({
   onChange,
   label = "Attach Files",
   hint = "PDF, JPG, PNG, DOC, XLS, ZIP — select several at once",
+  compact = false,
 }: {
   value: string | null | undefined;
   onChange: (v: string) => void;
   label?: string;
   hint?: string;
+  /** Single-line chip row for compact document editors (no thumbnail box). */
+  compact?: boolean;
 }) {
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState("");
@@ -571,6 +614,30 @@ export function MultiFileUploader({
   }
 
   const isImg = (u: string) => /\.(jpe?g|png|gif|webp|bmp)$/i.test(u);
+
+  if (compact) {
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="whitespace-nowrap text-[11px] font-semibold text-slate-600">
+          {label}{list.length ? ` (${list.length})` : ""}
+        </span>
+        <label className={`cursor-pointer rounded-md bg-indigo-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 ${uploading ? "opacity-60" : ""}`}>
+          {uploading ? `Uploading ${progress}…` : "📎 Attach"}
+          <input type="file" multiple className="hidden" onChange={handleFiles} disabled={uploading} />
+        </label>
+        {list.map((url, idx) => {
+          const name = decodeURIComponent(url.split("/").pop() ?? "file").replace(/^\d+_/, "");
+          return (
+            <span key={idx} className="inline-flex max-w-[190px] items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600">
+              <span aria-hidden>{FILE_ICON(name)}</span>
+              <a href={url} target="_blank" rel="noreferrer" className="truncate font-medium text-indigo-700 hover:underline" title={name}>{name}</a>
+              <button type="button" title="Remove" onClick={() => onChange(list.filter((_, i) => i !== idx).join(","))} className="font-bold text-rose-500">✕</button>
+            </span>
+          );
+        })}
+      </div>
+    );
+  }
 
   return (
     <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3">

@@ -412,7 +412,9 @@ export const documents = pgTable(
     index("documents_fbrstatus_idx").on(t.fbrStatus),
     index("documents_fbrno_idx").on(t.fbrInvoiceNo),
     check("documents_type_chk", sql`${t.docType} in ('QUOT','SO','SINV','PO','PINV','SRET','PRET','POS','ADJ')`),
-    check("documents_grand_chk", sql`${t.grandTotal} >= 0`),
+    // No >= 0 check on grand_total: a stock-adjustment (ADJ) note's signed net
+    // (stock-in value minus stock-out value) can legitimately be negative.
+    // The API enforces grand_total >= 0 for every other document type.
     check("documents_paid_chk", sql`${t.paidAmount} >= 0`),
     check("documents_aitsec_chk", sql`${t.aitSection} in ('none','goods','services','contract')`),
     check("documents_fbr_chk", sql`${t.fbrStatus} in ('not_synced','queued','synced','failed','not_required')`),
@@ -437,6 +439,9 @@ export const documentLines = pgTable(
     discountAmt: numeric("discount_amt", { precision: 14, scale: 2 }).notNull().default("0"),
     amount: numeric("amount", { precision: 14, scale: 2 }).notNull().default("0"),
     returnCondition: varchar("return_condition", { length: 20 }).notNull().default("normal"),
+    // Stock-adjustment direction for ADJ lines only: 'in' adds stock, 'out' reduces it.
+    // Qty/rate/amount stay positive (DB checks); direction selects qtyIn vs qtyOut on the ledger.
+    adjDirection: varchar("adj_direction", { length: 10 }).notNull().default("in"),
     // Line-level tax (services vs goods can differ on the same invoice)
     itemType: varchar("item_type", { length: 20 }).notNull().default("goods"),
     salesTaxRate: numeric("sales_tax_rate", { precision: 8, scale: 3 }).notNull().default("18"),
@@ -456,6 +461,7 @@ export const documentLines = pgTable(
     check("document_lines_rate_chk", sql`${t.rate} >= 0`),
     check("document_lines_amt_chk", sql`${t.amount} >= 0`),
     check("document_lines_cond_chk", sql`${t.returnCondition} in ('normal','damaged','broken')`),
+    check("document_lines_adjdir_chk", sql`${t.adjDirection} in ('in','out')`),
     check("document_lines_type_chk", sql`${t.itemType} in ('goods','services')`),
     check("document_lines_aitsec_chk", sql`${t.aitSection} in ('none','goods','services','contract')`),
   ]

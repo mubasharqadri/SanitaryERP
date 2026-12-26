@@ -18,13 +18,21 @@ function LoginForm() {
   const [branches, setBranches] = useState<Br[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [optsLoading, setOptsLoading] = useState(true);
+  const [optsError, setOptsError] = useState("");
+
+  const [optsVersion, setOptsVersion] = useState(0);
 
   useEffect(() => {
-    fetch("/api/auth?options=1")
-      .then((r) => r.json())
-      .then((d) => {
-        const cos = (d.companies ?? []) as Co[];
-        const brs = (d.branches ?? []) as Br[];
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch("/api/auth?options=1");
+        const d = (await r.json().catch(() => ({}))) as { companies?: Co[]; branches?: Br[]; error?: string };
+        if (!r.ok) throw new Error(d.error || `Server responded with ${r.status}.`);
+        if (cancelled) return;
+        const cos = d.companies ?? [];
+        const brs = d.branches ?? [];
         setCompanies(cos); setBranches(brs);
         const def = cos.find((c) => c.isDefault) ?? cos[0];
         if (def) {
@@ -32,9 +40,18 @@ function LoginForm() {
           const ho = brs.find((b) => b.companyId === def.id && b.isHeadOffice) ?? brs.find((b) => b.companyId === def.id);
           if (ho) setBranchId(String(ho.id));
         }
-      })
-      .catch(() => setError("Unable to load company and branch list."));
-  }, []);
+      } catch (e) {
+        if (!cancelled) {
+          setOptsError(
+            `Unable to load company and branch list. ${e instanceof Error ? e.message : "Please check your connection and try again."}`,
+          );
+        }
+      } finally {
+        if (!cancelled) setOptsLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [optsVersion]);
 
   const companyBranches = useMemo(() => branches.filter((b) => String(b.companyId) === companyId), [branches, companyId]);
 
@@ -49,7 +66,7 @@ function LoginForm() {
     setBusy(true); setError("");
     try {
       const res = await fetch("/api/auth", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password, companyId: Number(companyId), branchId: branchId || null }) });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(data.error || "Login failed");
       router.push(next);
     } catch (err) { setError(err instanceof Error ? err.message : "Login failed"); }
@@ -67,15 +84,15 @@ function LoginForm() {
         <form onSubmit={submit} className="mt-6 space-y-4">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-600">Company</span>
-            <select value={companyId} onChange={(e) => changeCompany(e.target.value)} required className="w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100">
-              <option value="">— Select Company —</option>
+            <select value={companyId} onChange={(e) => changeCompany(e.target.value)} required disabled={optsLoading} className="w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 disabled:opacity-60">
+              <option value="">{optsLoading ? "Loading companies…" : "— Select Company —"}</option>
               {companies.map((c) => <option key={c.id} value={c.id}>{c.name}{c.isDefault ? " (Default)" : ""}</option>)}
             </select>
           </label>
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-600">Branch</span>
-            <select value={branchId} onChange={(e) => setBranchId(e.target.value)} className="w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100">
-              <option value="">— All Branches (Head Office Admin only) —</option>
+            <select value={branchId} onChange={(e) => setBranchId(e.target.value)} disabled={optsLoading} className="w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 disabled:opacity-60">
+              <option value="">{optsLoading ? "Loading branches…" : "— All Branches (Head Office Admin only) —"}</option>
               {companyBranches.map((b) => <option key={b.id} value={b.id}>{b.name} ({b.code}){b.isHeadOffice ? " · Head Office" : ""}</option>)}
             </select>
             <span className="mt-1 block text-[10px] text-slate-400">Branch staff are restricted to their assigned branch. Head-office administrators may choose all branches.</span>
@@ -90,6 +107,19 @@ function LoginForm() {
             <input type="password" value={password} onChange={(e) => setPassword(e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100" placeholder="••••••••" />
           </label>
+          {optsError && (
+            <div className="flex items-center justify-between gap-3 rounded-xl bg-amber-50 px-4 py-2.5 text-sm text-amber-800">
+              <span>{optsError}</span>
+              <button type="button" onClick={() => { setOptsLoading(true); setOptsError(""); setOptsVersion((v) => v + 1); }} disabled={optsLoading} className="shrink-0 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50">
+                {optsLoading ? "Loading…" : "↻ Retry"}
+              </button>
+            </div>
+          )}
+          {!optsLoading && !optsError && companies.length === 0 && (
+            <div className="rounded-xl bg-amber-50 px-4 py-2.5 text-sm text-amber-800">
+              No company found yet. Ask your administrator to create a company (Settings → Companies) after signing in, or check the server database setup.
+            </div>
+          )}
           {error && <div className="rounded-xl bg-rose-50 px-4 py-2.5 text-sm text-rose-700">{error}</div>}
           <button disabled={busy || !companyId} className="w-full rounded-xl bg-indigo-600 py-3 font-bold text-white hover:bg-indigo-700 disabled:opacity-50">
             {busy ? "Signing in…" : "🔐 Sign In to Selected Branch"}

@@ -38,6 +38,7 @@ const NAV: Array<{ section: string; links: NavLink[] }> = [
       { href: "/inventory/items", icon: "📦", label: "Items" },
       { href: "/inventory/warehouses", icon: "🏬", label: "Warehouses" },
       { href: "/inventory/stock", icon: "📋", label: "Stock Ledger" },
+      { href: "/inventory/stock-adjustments", icon: "🔧", label: "Stock Adjustments" },
       { href: "/inventory/quotations", icon: "📝", label: "Quotations" },
       { href: "/inventory/sales-orders", icon: "🧾", label: "Sales Orders" },
       { href: "/inventory/sales", icon: "🧮", label: "Sales Invoices" },

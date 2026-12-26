@@ -64,6 +64,13 @@
       "when": 1792151835221,
       "tag": "0008_omniscient_mikhail_rasputin",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798279402951,
+      "tag": "0009_stock_adjustment_direction",
+      "breakpoints": true
     }
   ]
 }
