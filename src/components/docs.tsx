@@ -196,6 +196,19 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Load failed")); }
   }
 
+  async function navView(dir: 1 | -1) {
+    if (!view) return;
+    try {
+      const fresh = await api<{ documents: Doc[] }>(`/api/documents?type=${docType}`);
+      const ids = fresh.documents.map((d) => d.id);
+      const idx = ids.indexOf(view.document.id);
+      const target = ids[idx + dir];
+      if (target === undefined) return setMsg(idx < 0 ? "!موجودہ دستاویز فہرست میں نہیں ملی" : dir < 0 ? "!یہ پہلی دستاویز ہے" : "!یہ آخری دستاویز ہے");
+      setViewKind("doc");
+      setView(await api(`/api/documents?id=${target}`));
+    } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Navigation failed")); }
+  }
+
   async function cancelDoc(id: number) {
     if (!confirm("Are you sure you want to Cancel this document? Stock ledger updates will be deleted, and vouchers will be set to Cancelled.")) return;
     try {
@@ -237,6 +250,11 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
         }),
       });
       setShow(false); setLines([]); reload();
+      // Stay right here: show the saved document's print view immediately
+      // (Print / PDF / Next-Previous / + New buttons — no list round-trip).
+      if (res.document?.id) {
+        try { setViewKind("doc"); setView(await api(`/api/documents?id=${res.document.id}`)); } catch { /* list still shows it */ }
+      }
       let m = `${isEdit ? "Updated" : "Saved"} ${res.document?.docNo ?? "Document"} ✓ Net payable Rs ${money(res.netPayable ?? grand)}`;
       if (blankDropped) m += ` · ${blankDropped} empty row(s) skipped`;
       if (res.fbr) m += res.fbr.ok ? ` · 📡 FBR ${res.fbr.fbrInvoiceNo} ✓` : ` · 📡 FBR failed: ${(res.fbr.errors ?? []).join("; ")}`;
@@ -669,6 +687,10 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                 {viewKind === "challan" ? "🧾 Invoice" : "🚚 Delivery Challan"}
               </Btn>
             )}
+            <span className="mx-1 text-slate-300">|</span>
+            <Btn small tone="ghost" onClick={() => navView(-1)}>◀ Prev</Btn>
+            <Btn small tone="ghost" onClick={() => navView(1)}>Next ▶</Btn>
+            <Btn small tone="success" onClick={() => { setView(null); resetForm(); }}>+ New {title}</Btn>
           </div>
           {viewKind === "challan" && view.document.docType !== "ADJ" ? (
             <ChallanPrint view={view} partyName={partyName(view.document.partyId)} ctx={printCtx} />
@@ -698,9 +720,17 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
             </div>
           )}
 
-          <div className="no-print mt-3 flex justify-end gap-2">
-            <Btn tone="ghost" onClick={() => window.print()}>🖨️ Print</Btn>
-            <Btn onClick={() => setView(null)}>Close</Btn>
+          <div className="no-print mt-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex gap-2">
+              <Btn tone="ghost" onClick={() => navView(-1)}>◀ Prev</Btn>
+              <Btn tone="ghost" onClick={() => navView(1)}>Next ▶</Btn>
+            </div>
+            <div className="flex gap-2">
+              <Btn tone="ghost" onClick={() => window.print()}>🖨️ Direct Print</Btn>
+              <Btn tone="ghost" onClick={() => window.print()}>📄 Save as PDF</Btn>
+              <Btn tone="success" onClick={() => { setView(null); resetForm(); }}>+ New</Btn>
+              <Btn onClick={() => setView(null)}>Close</Btn>
+            </div>
           </div>
         </Modal>
       )}

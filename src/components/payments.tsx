@@ -73,6 +73,27 @@ export default function PaymentsFlow({ partyKind }: { partyKind: "customer" | "v
     finally { setSaving(false); }
   }
 
+  async function navSaved(dir: 1 | -1) {
+    if (!saved) return;
+    const ids = recent.map((v) => v.id);
+    const idx = ids.indexOf(saved.voucher.id);
+    const t = recent[idx + dir];
+    if (!t) return setMsg(dir < 0 ? "!یہ پہلا لین دین ہے" : "!یہ آخری لین دین ہے");
+    try {
+      const det = await api<{ voucher: Voucher }>("/api/vouchers?id=" + t.id);
+      const v = det.voucher;
+      const pp = v.partyId ? partyMap[v.partyId] : undefined;
+      setSaved({
+        voucher: v,
+        settledAmount: v.flow === "out" ? Number(v.totalDebit) : Number(v.totalCredit),
+        promise: null,
+        party: { id: v.partyId ?? 0, name: pp?.name ?? saved.party.name, type: pp?.type ?? saved.party.type },
+      });
+    } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Navigation failed")); }
+  }
+
+  function startNew() { setSaved(null); setPartyId(""); setAmount(""); setEarlyDiscount(""); setDiscount(""); setChequeNo(""); setNarration(""); setUsePromise(false); setPromiseDate(""); setPromiseAmount(""); setPromiseNote(""); }
+
   const title = isCust ? "🧾 Customer Receipts" : "💸 Vendor Payments";
   const sub = isCust
     ? "Receipt from customer · Refund to customer · Early-payment & general discount · Cheque (pending till cleared) · Balance promise (waada)"
@@ -213,9 +234,17 @@ export default function PaymentsFlow({ partyKind }: { partyKind: "customer" | "v
             <div className="flex justify-between text-xs"><span>Prepared By</span><span>Signature / Stamp</span></div>
             <div className="mt-4 text-center text-[11px] text-slate-400">Thank you! · {printCtx.companyName}</div>
           </div>
-          <div className="no-print mt-3 flex justify-end gap-2">
-            <Btn tone="ghost" onClick={() => window.print()}>🖨️ Print</Btn>
-            <Btn onClick={() => setSaved(null)}>New Entry</Btn>
+          <div className="no-print mt-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex gap-2">
+              <Btn tone="ghost" onClick={() => navSaved(-1)}>◀ Prev</Btn>
+              <Btn tone="ghost" onClick={() => navSaved(1)}>Next ▶</Btn>
+            </div>
+            <div className="flex gap-2">
+              <Btn tone="ghost" onClick={() => window.print()}>🖨️ Direct Print</Btn>
+              <Btn tone="ghost" onClick={() => window.print()}>📄 Save as PDF</Btn>
+              <Btn tone="success" onClick={startNew}>+ New</Btn>
+              <Btn onClick={() => setSaved(null)}>Close</Btn>
+            </div>
           </div>
         </Modal>
       )}
