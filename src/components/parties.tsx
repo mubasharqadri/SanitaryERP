@@ -161,6 +161,10 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
       )}
       {detail && (
         <Modal title={`${detail.party.name} — Profile`} onClose={() => setDetail(null)} wide>
+          <div className="mb-3 flex items-center justify-between rounded-lg bg-indigo-50 px-3 py-2 text-sm">
+            <span className="font-semibold text-indigo-900">📒 مکمل Ledger — ہر Invoice کے نیچے اس کی Receipt/Payment اور Edit</span>
+            <a href={`${type === "customer" ? "/accounts/customer-ledger" : "/accounts/vendor-ledger"}?partyId=${detail.party.id}`} className="rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700">Full Ledger کھولیں →</a>
+          </div>
           <div className="flex gap-4 items-start border-b pb-4 mb-4">
             <div className="h-20 w-24 bg-slate-200 border rounded-xl overflow-hidden flex items-center justify-center text-3xl shrink-0">
               {detail.party.contactPic ? (
