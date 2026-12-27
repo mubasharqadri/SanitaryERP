@@ -77,7 +77,7 @@ export async function POST(req: Request) {
   catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch" }, { status: 400 }); }
   try {
     const rows = await db.insert(items).values({
-      code: p.code, barcode: p.barcode || null, name: p.name, category: p.category || "General",
+      code: p.code, barcode: p.barcode || null, name: p.name, nameUrdu: p.nameUrdu || null, category: p.category || "General",
       brand: p.brand || null, model: p.model || null, unit: p.unit || "PCS",
       size: p.size || null, color: p.color || null, design: p.design || null,
       origin: p.origin || "Local", featured: !!p.featured,
@@ -108,7 +108,7 @@ export async function PUT(req: Request) {
   const current = await db.select().from(items).where(and(eq(items.id, id), rowScope)).limit(1);
   if (!current[0]) return NextResponse.json({ error: "Item not found in your selected company/branch" }, { status: 404 });
   await db.update(items).set({
-    code: p.code, barcode: p.barcode, name: p.name, category: p.category, brand: p.brand,
+    code: p.code, barcode: p.barcode, name: p.name, nameUrdu: p.nameUrdu !== undefined ? (p.nameUrdu || null) : undefined, category: p.category, brand: p.brand,
     model: p.model, unit: p.unit, size: p.size, color: p.color, design: p.design,
     origin: p.origin, featured: p.featured, costPrice: p.costPrice !== undefined ? String(p.costPrice) : undefined,
     salePrice: p.salePrice !== undefined ? String(p.salePrice) : undefined,

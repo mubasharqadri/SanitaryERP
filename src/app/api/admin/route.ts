@@ -119,7 +119,7 @@ export async function POST(req: Request) {
     }
   }
   if (entity === "salesmen") {
-    const rows = await db.insert(salesmen).values({ name: d.name, phone: d.phone || null, area: d.area || null, commissionRate: String(d.commissionRate ?? 0), active: d.active ?? true, pictures: d.pictures || null, documents: d.documents || null, companyId: (user as unknown as { companyId?: number | null }).companyId ?? null, branchId: (user as unknown as { branchId?: number | null }).branchId ?? null }).returning();
+    const rows = await db.insert(salesmen).values({ name: d.name, phone: d.phone || null, area: d.area || null, commissionRate: String(d.commissionRate ?? 0), joiningDate: d.joiningDate || null, leftDate: d.leftDate || null, leftReason: d.leftReason || null, active: d.active ?? true, pictures: d.pictures || null, documents: d.documents || null, companyId: (user as unknown as { companyId?: number | null }).companyId ?? null, branchId: (user as unknown as { branchId?: number | null }).branchId ?? null }).returning();
     await audit(user.id, user.username, "create", "salesmen", String(rows[0].id), rows[0]);
     return NextResponse.json({ row: rows[0] });
   }
@@ -185,7 +185,7 @@ export async function PUT(req: Request) {
     }
   }
   if (entity === "salesmen") {
-    await db.update(salesmen).set({ name: d.name, phone: d.phone, area: d.area, commissionRate: d.commissionRate !== undefined ? String(d.commissionRate) : undefined, active: d.active, pictures: d.pictures, documents: d.documents, updatedAt: new Date() }).where(eq(salesmen.id, id));
+    await db.update(salesmen).set({ name: d.name, phone: d.phone, area: d.area, commissionRate: d.commissionRate !== undefined ? String(d.commissionRate) : undefined, joiningDate: d.joiningDate !== undefined ? (d.joiningDate || null) : undefined, leftDate: d.leftDate !== undefined ? (d.leftDate || null) : undefined, leftReason: d.leftReason !== undefined ? (d.leftReason || null) : undefined, active: d.active, pictures: d.pictures, documents: d.documents, updatedAt: new Date() }).where(eq(salesmen.id, id));
     return NextResponse.json({ ok: true });
   }
   if (entity === "letterheads") {

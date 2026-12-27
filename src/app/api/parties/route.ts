@@ -139,6 +139,7 @@ export async function POST(req: Request) {
     salesmanId: p.salesmanId ? Number(p.salesmanId) : null,
     filerStatus: p.filerStatus ?? "filer", salesTaxRegistered: p.salesTaxRegistered ?? false,
     province: p.province ?? null, contactPerson: p.contactPerson || null, contactPic: p.contactPic || null,
+    nameUrdu: p.nameUrdu || null,
     companyId: writeScope.companyId, branchId: writeScope.branchId, active: p.active ?? true,
   }).returning();
   await audit(user.id, user.username, "create", "parties", String(rows[0].id), rows[0]);
@@ -163,6 +164,7 @@ export async function PUT(req: Request) {
     salesmanId: p.salesmanId === null || p.salesmanId === "" ? null : (p.salesmanId !== undefined ? Number(p.salesmanId) : undefined),
     filerStatus: p.filerStatus, salesTaxRegistered: p.salesTaxRegistered, province: p.province,
     contactPerson: p.contactPerson !== undefined ? (p.contactPerson || null) : undefined,
+    nameUrdu: p.nameUrdu !== undefined ? (p.nameUrdu || null) : undefined,
     contactPic: p.contactPic, documents: p.documents,
     active: p.active, updatedAt: new Date(),
   }).where(and(eq(parties.id, id), rowScope));

@@ -41,6 +41,33 @@ export async function GET(req: Request) {
   const id = url.searchParams.get("id");
   const partyId = url.searchParams.get("partyId");
   const scope = scopedWhere(user as ScopedUser, documents.companyId, documents.branchId, { branchOperational: true });
+  if (url.searchParams.get("itemHistory")) {
+    const itemId = Number(url.searchParams.get("itemId"));
+    const histPartyId = url.searchParams.get("partyId") ? Number(url.searchParams.get("partyId")) : null;
+    if (!itemId) return NextResponse.json({ error: "itemId is required" }, { status: 400 });
+    const rows = await db.select({
+      docType: documents.docType, docNo: documents.docNo, date: documents.date, partyId: documents.partyId,
+      qty: documentLines.qty, rate: documentLines.rate, discountPct: documentLines.discountPct,
+      discountAmt: documentLines.discountAmt, amount: documentLines.amount, unit: documentLines.unit,
+    }).from(documentLines)
+      .innerJoin(documents, eq(documentLines.documentId, documents.id))
+      .where(and(eq(documentLines.itemId, itemId), scope, sql`${documents.status} != 'Cancelled'`, inArray(documents.docType, ["SINV", "POS", "PINV"])))
+      .orderBy(desc(documents.date), desc(documents.id)).limit(80);
+    const partyScope = scopedWhere(user as ScopedUser, parties.companyId, parties.branchId, { allowCompanyWide: true });
+    const ps = await db.select({ id: parties.id, name: parties.name }).from(parties).where(partyScope);
+    const pmap: Record<number, string> = {};
+    for (const x of ps) pmap[x.id] = x.name;
+    const mapRow = (r: (typeof rows)[number]) => ({
+      date: String(r.date).slice(0, 10), docNo: r.docNo, docType: r.docType,
+      qty: num(r.qty), rate: num(r.rate), discountPct: num(r.discountPct),
+      discountAmt: num(r.discountAmt), amount: num(r.amount), unit: r.unit,
+      partyId: r.partyId, partyName: r.partyId ? pmap[r.partyId] ?? "—" : "—",
+    });
+    const purchases = rows.filter((r) => r.docType === "PINV").slice(0, 5).map(mapRow);
+    const partyPurchases = histPartyId ? rows.filter((r) => r.docType === "PINV" && r.partyId === histPartyId).slice(0, 5).map(mapRow) : [];
+    const partySales = histPartyId ? rows.filter((r) => (r.docType === "SINV" || r.docType === "POS") && r.partyId === histPartyId).slice(0, 5).map(mapRow) : [];
+    return NextResponse.json({ purchases, partyPurchases, partySales });
+  }
   if (id) {
     const d = await db.select().from(documents).where(and(eq(documents.id, Number(id)), scope));
     if (!d[0]) return NextResponse.json({ error: "Not found" }, { status: 404 });

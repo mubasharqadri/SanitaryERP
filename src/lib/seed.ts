@@ -2,8 +2,9 @@ import { db } from "@/db";
 import {
   companies, branches, currencies, users, permissions, salesmen, accounts,
   warehouses, parties, partySites, items, letterheads, documents, vouchers, stockLedger, incentives,
-  taxSettings, fbrSettings,
+  taxSettings, fbrSettings, cities, areas,
 } from "@/db/schema";
+import { PAK_CITIES, PAK_AREAS } from "@/lib/pakistan-geo";
 import { hashPassword } from "@/lib/auth";
 import { eq, sql, and, isNull, or } from "drizzle-orm";
 
@@ -224,6 +225,18 @@ async function runSeed() {
     pos: { v: true, c: true, e: true }, stock: { v: true, c: false, e: false },
   };
   for (const [menuKey, p] of Object.entries(menuDefaults)) await db.insert(permissions).values({ userId: cashier.id, menuKey, canView: p.v, canCreate: p.c, canEdit: p.e, canDelete: false, canPrint: true, canExport: false });
+
+  // Preloaded Pakistan geography (cities + major areas) for party/recovery masters
+  const cityRows = await db.insert(cities).values(PAK_CITIES.map((c) => ({ name: c.name, province: c.province, companyId: comp.id, branchId: null }))).returning();
+  const cityIdByName: Record<string, number> = {};
+  for (const r of cityRows) cityIdByName[r.name] = r.id;
+  const areaVals: Array<{ cityId: number; name: string; companyId: number; branchId: null }> = [];
+  for (const [city, names] of Object.entries(PAK_AREAS)) {
+    const cid = cityIdByName[city];
+    if (!cid) continue;
+    for (const n of names) areaVals.push({ cityId: cid, name: n, companyId: comp.id, branchId: null });
+  }
+  if (areaVals.length) await db.insert(areas).values(areaVals);
 
   await db.insert(letterheads).values({
     companyId: comp.id, branchId: ho.id, name: "Standard",

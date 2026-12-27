@@ -92,6 +92,13 @@
       "when": 1798350308564,
       "tag": "0012_partial_delivery_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1798367302026,
+      "tag": "0013_cities_areas_bilingual",
+      "breakpoints": true
     }
   ]
 }

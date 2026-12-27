@@ -33,9 +33,9 @@ type DocLine = {
   furtherTaxRate?: number | string; furtherTax?: number;
   aitSection?: string; aitRate?: number | string; aitAmount?: number; adjDirection?: string;
 };
-type PrintLine = { description?: string | null; qty: number; rate: number; amount: number; discountPct?: number; discountAmt?: number;
+type PrintLine = { itemId?: number | null; description?: string | null; qty: number; rate: number; amount: number; discountPct?: number; discountAmt?: number;
   salesTaxRate?: number | string; salesTax?: number; taxExempt?: boolean; aitAmount?: number; unit?: string; adjDirection?: string };
-type Party = { id: number; name: string; filerStatus: string; salesTaxRegistered: boolean; ntn: string | null; strn: string | null; cnic: string | null; contactPerson?: string | null; contactPic?: string | null; city?: string | null; area?: string | null; phone?: string | null; mobile?: string | null; email?: string | null; province?: string | null };
+type Party = { id: number; name: string; nameUrdu?: string | null; filerStatus: string; salesTaxRegistered: boolean; ntn: string | null; strn: string | null; cnic: string | null; contactPerson?: string | null; contactPic?: string | null; city?: string | null; area?: string | null; phone?: string | null; mobile?: string | null; email?: string | null; province?: string | null };
 type TaxSettings = {
   salesTaxRate: string; enableSalesTax: boolean; furtherTaxRate: string; enableFurtherTax: boolean;
   aitGoodsFiler: string; aitGoodsLate: string; aitGoodsNon: string;
@@ -69,7 +69,7 @@ const DOC_PRINT_TITLE: Record<string, string> = {
 export function DocManager({ docType, title, icon, showConvert = true }: { docType: string; title: string; icon: string; showConvert?: boolean }) {
   const { data, loading, reload } = useApi<{ documents: Doc[] }>(`/api/documents?type=${docType}`);
   const { data: partyData } = useApi<{ parties: Party[] }>(docType === "ADJ" ? null : `/api/parties?type=${PARTY_TYPE[docType] ?? "customer"}`);
-  const { data: itemData, error: itemsError, loading: itemsLoading, reload: reloadItems } = useApi<{ items: Array<{ id: number; code: string; name: string; salePrice: string; costPrice: string; unit: string; stock: number; pictures: string | null }> }>("/api/items");
+  const { data: itemData, error: itemsError, loading: itemsLoading, reload: reloadItems } = useApi<{ items: Array<{ id: number; code: string; name: string; nameUrdu?: string | null; salePrice: string; costPrice: string; unit: string; stock: number; pictures: string | null }> }>("/api/items");
   const { data: whData } = useApi<{ rows: Array<{ id: number; name: string }> }>("/api/admin?entity=warehouses");
   const { data: smData } = useApi<{ rows: Array<{ id: number; name: string }> }>("/api/admin?entity=salesmen");
   const { data: taxData } = useApi<{ settings: TaxSettings }>("/api/tax");
@@ -84,6 +84,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const [view, setView] = useState<{ document: Doc; lines: DocLine[]; delivery?: { lines: Array<{ lineId: number; description: string | null; ordered: number; delivered: number; remaining: number }>; invoices: Array<{ id: number; docNo: string; docType: string; date: string; grandTotal: string }> } } | null>(null);
   const [viewQ, setViewQ] = useState("");
   const [viewKind, setViewKind] = useState<"doc" | "challan">("doc");
+  const [printFmt, setPrintFmt] = useState<"A4" | "A5" | "Thermal">("A4");
   const [syncing, setSyncing] = useState<number | null>(null);
   const [h, setH] = useState({ partyId: "", warehouseId: "", salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "", biltyNo: "", biltyDate: "", driverName: "", driverPhone: "" });
   const [lines, setLines] = useState<DocLine[]>([]);
@@ -320,6 +321,38 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   }
 
   const partyName = (id: number | null) => (partyData?.parties ?? []).find((p) => p.id === id)?.name ?? (id ? "#" + id : "—");
+  const partyUrdu = (id: number | null) => (partyData?.parties ?? []).find((p) => p.id === id)?.nameUrdu ?? "";
+  const itemUrduOf = (itemId?: number | null) => itemId ? ((itemData?.items ?? []).find((x) => x.id === itemId)?.nameUrdu ?? "") : "";
+
+  function exportViewExcel() {
+    if (!view) return;
+    const d = view.document;
+    const esc = (v: unknown) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const ls = view.lines;
+    const totQty = ls.reduce((a, l) => a + num(l.qty), 0);
+    const totNet = ls.reduce((a, l) => a + (l.adjDirection === "out" ? -num(l.amount) : num(l.amount)), 0);
+    const totST = ls.reduce((a, l) => a + num(l.salesTax), 0);
+    const rows = ls.map((l, i) => {
+      const gross = num(l.qty) * num(l.rate);
+      const discAmt = num(l.discountAmt) || Math.round(((gross * num(l.discountPct)) / 100) * 100) / 100;
+      const netv = l.adjDirection === "out" ? -num(l.amount) : num(l.amount);
+      return `<tr><td>${i + 1}</td><td>${esc(l.description)}</td><td>${esc(itemUrduOf(l.itemId))}</td><td>${num(l.qty)}</td><td>${esc(l.unit ?? "")}</td><td>${num(l.rate)}</td><td>${Math.round(gross * 100) / 100}</td><td>${num(l.discountPct) || ""}</td><td>${discAmt || ""}</td><td>${netv}</td><td>${num(l.salesTax) || ""}</td><td>${num(l.aitAmount) || ""}</td></tr>`;
+    }).join("");
+    const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"/><style>table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #cbd5e1; padding: 6px; font-family: Arial, sans-serif; } th { background: #eef2ff; }</style></head><body>
+      <h2>${esc(printCtx.companyName)} — ${esc(DOC_PRINT_TITLE[d.docType] ?? d.docType)} ${esc(d.docNo)}</h2>
+      <p><b>Party:</b> ${esc(partyName(d.partyId))} ${esc(partyUrdu(d.partyId))}<br/><b>Date:</b> ${esc(String(d.date).slice(0, 10))} &nbsp; <b>Payment:</b> ${esc(d.paymentMode)}${d.biltyNo ? `<br/><b>Bilty:</b> ${esc(d.biltyNo)} ${esc(d.biltyDate ? String(d.biltyDate).slice(0, 10) : "")} &nbsp; <b>Driver:</b> ${esc(d.driverName ?? "")} ${esc(d.driverPhone ?? "")}` : ""}</p>
+      <table><thead><tr><th>Sr</th><th>Item (English)</th><th>Item (اردو)</th><th>Qty</th><th>Unit</th><th>Rate</th><th>Gross</th><th>Disc %</th><th>Disc Amt</th><th>Net</th><th>Sales Tax</th><th>AIT</th></tr></thead>
+      <tbody>${rows}
+      <tr><td colspan="3"><b>Total</b></td><td><b>${Math.round(totQty * 100) / 100}</b></td><td colspan="5"></td><td><b>${Math.round(totNet * 100) / 100}</b></td><td><b>${Math.round(totST * 100) / 100}</b></td><td></td></tr>
+      <tr><td colspan="9"><b>Grand Total</b></td><td colspan="3"><b>${num(d.grandTotal)}</b></td></tr>
+      </tbody></table></body></html>`;
+    const blob = new Blob(["\ufeff" + html], { type: "application/vnd.ms-excel" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${d.docNo}.xls`;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
   const isWalkin = !!party && party.name.toLowerCase().includes("walk-in");
   const isRet = docType === "SRET" || docType === "PRET";
   const showFbr = FBR_TYPES.includes(docType);
@@ -333,16 +366,27 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     return out;
   };
 
+  // ---- Price history panel (per line): last sales/purchases of the selected item ----
+  type HistRow = { date: string; docNo: string; docType: string; qty: number; rate: number; discountPct: number; discountAmt: number; unit: string | null; partyName: string };
+  const [hist, setHist] = useState<{ lineIdx: number; itemId: number; data: { purchases: HistRow[]; partyPurchases: HistRow[]; partySales: HistRow[] } | null; missingCustomer: boolean } | null>(null);
+  async function loadHistory(lineIdx: number, itemId: number) {
+    setHist({ lineIdx, itemId, data: null, missingCustomer: !h.partyId });
+    try {
+      const d = await api<{ purchases: HistRow[]; partyPurchases: HistRow[]; partySales: HistRow[] }>(`/api/documents?itemHistory=1&itemId=${itemId}${h.partyId ? `&partyId=${h.partyId}` : ""}`);
+      setHist({ lineIdx, itemId, data: d, missingCustomer: !h.partyId });
+    } catch { setHist({ lineIdx, itemId, data: null, missingCustomer: !h.partyId }); }
+  }
+
   // Searchable option lists (catalog can exceed 3000 items — native select is unusable)
   const itemOptions: SearchOption[] = (itemData?.items ?? []).map((i) => ({
     value: i.id,
     label: `${i.code} — ${i.name} (Stk: ${i.stock})`,
-    keywords: `${i.code} ${i.name}`,
+    keywords: `${i.code} ${i.name} ${i.nameUrdu ?? ""}`,
   }));
   const partyOptions: SearchOption[] = (partyData?.parties ?? []).map((p) => ({
     value: p.id,
     label: `${p.name} [${FILER_BADGE[p.filerStatus] ?? p.filerStatus}${p.salesTaxRegistered ? ", ST-Reg" : ""}]`,
-    keywords: `${p.name} ${p.ntn ?? ""} ${p.strn ?? ""} ${p.cnic ?? ""}`,
+    keywords: `${p.name} ${p.nameUrdu ?? ""} ${p.ntn ?? ""} ${p.strn ?? ""} ${p.cnic ?? ""}`,
   }));
   const invoiceOptions: SearchOption[] = filteredInvoices.map((inv) => ({
     value: inv.id,
@@ -523,6 +567,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                       const patch = (p: Partial<DocLine>) => setLines(lines.map((x, xi) => (xi === i ? { ...x, ...p } : x)));
                       const num2 = (n: number) => (n ? money(n) : "—");
                       return (
+                        <>
                         <tr key={i} className="hover:bg-indigo-50/30">
                           <td className="px-1.5 py-0.5 text-center text-[11px] text-slate-400">{i + 1}</td>
                           <td className="px-1 py-0.5" onKeyDown={(e) => {
@@ -540,6 +585,8 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                               onChange={(v) => {
                                 const it = (itemData?.items ?? []).find((x) => String(x.id) === v);
                                 patch({ itemId: it ? it.id : null, description: it ? `${it.code} — ${it.name}` : l.description, rate: l.rate || (it ? Number(isPurchase || isAdj ? it.costPrice : it.salePrice) : 0) });
+                                if (it && (docType === "SINV" || docType === "PINV")) void loadHistory(i, it.id);
+                                else if (!it && hist?.lineIdx === i) setHist(null);
                                 // Completing the last row opens the next line automatically.
                                 if (it && i === lines.length - 1) setLines((prev) => [...prev, blankLine()]);
                               }}
@@ -548,6 +595,12 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                               searchPlaceholder="Type code / name / brand…"
                               emptyText={itemsError ? "Items failed to load — use Retry above" : "No item matches"}
                             />
+                            {(docType === "SINV" || docType === "PINV") && l.itemId ? (
+                              <button type="button" className="mt-0.5 text-[10px] font-bold text-indigo-600 hover:underline"
+                                onClick={() => hist?.lineIdx === i ? setHist(null) : void loadHistory(i, l.itemId as number)}>
+                                📜 {hist?.lineIdx === i ? "History بند کریں" : "Price History"}
+                              </button>
+                            ) : null}
                           </td>
                           {isRet && (
                             <td className="px-1 py-0.5">
@@ -617,6 +670,61 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                             <button type="button" title="Remove line" className="font-bold text-rose-500 hover:text-rose-700" onClick={() => setLines(lines.filter((_, x) => x !== i))}>✕</button>
                           </td>
                         </tr>
+                        {hist && hist.lineIdx === i && l.itemId === hist.itemId && (() => {
+                          const hd = hist.data;
+                          const sect = (title: string, rows: HistRow[], showParty: boolean) => (
+                            <div className="min-w-[300px] flex-1">
+                              <div className="mb-1 text-[11px] font-bold text-indigo-900">{title}</div>
+                              {rows.length === 0 ? <div className="text-[11px] text-slate-400">کوئی ریکارڈ نہیں</div> : (
+                                <table className="w-full text-[11px]">
+                                  <thead><tr className="text-left text-slate-500"><th className="py-0.5 pr-2 font-semibold">Date</th><th className="py-0.5 pr-2 font-semibold">Doc</th>{showParty && <th className="py-0.5 pr-2 font-semibold">Party</th>}<th className="py-0.5 pr-2 text-right font-semibold">Qty</th><th className="py-0.5 pr-2 text-right font-semibold">Rate</th><th className="py-0.5 text-right font-semibold">Disc</th></tr></thead>
+                                  <tbody>{rows.map((r, ri) => (
+                                    <tr key={ri} className="border-t border-indigo-100">
+                                      <td className="py-0.5 pr-2 whitespace-nowrap">{r.date}</td>
+                                      <td className="py-0.5 pr-2 font-mono">{r.docNo}</td>
+                                      {showParty && <td className="py-0.5 pr-2">{r.partyName}</td>}
+                                      <td className="py-0.5 pr-2 text-right">{r.qty}{r.unit ? ` ${r.unit}` : ""}</td>
+                                      <td className="py-0.5 pr-2 text-right font-bold">{money(r.rate)}</td>
+                                      <td className="py-0.5 text-right text-slate-600">{r.discountPct ? `${r.discountPct}%` : r.discountAmt ? money(r.discountAmt) : "—"}</td>
+                                    </tr>))}
+                                  </tbody>
+                                </table>
+                              )}
+                            </div>
+                          );
+                          return (
+                            <tr key={`hist-${i}`}>
+                              <td colSpan={12} className="bg-indigo-50/70 px-3 py-2">
+                                <div className="mb-1.5 flex items-center justify-between">
+                                  <span className="text-[11px] font-extrabold text-indigo-900">📜 Price History — حالیہ لین دین</span>
+                                  <span className="flex gap-2">
+                                    <button type="button" className="text-[11px] font-bold text-indigo-600 hover:underline" onClick={() => void loadHistory(i, hist.itemId)}>⟳ تازہ کریں</button>
+                                    <button type="button" className="font-bold text-rose-500 hover:text-rose-700" onClick={() => setHist(null)}>✕</button>
+                                  </span>
+                                </div>
+                                {!hd ? <div className="text-[11px] text-slate-500">تاریخ لوڈ ہو رہی ہے…</div> : (
+                                  <>
+                                    {hist.missingCustomer && docType === "SINV" && <div className="mb-2 rounded bg-amber-100 px-2 py-1 text-[11px] font-semibold text-amber-900">⚠️ پہلے کسٹمر منتخب کریں — پھر اسی کسٹمر کو آخری فروخت بھی دکھے گی۔</div>}
+                                    <div className="flex flex-wrap gap-4">
+                                      {docType === "SINV" ? (
+                                        <>
+                                          {sect("اس کسٹمر کو آخری فروخت — Last 5 sales to this customer", hd.partySales, false)}
+                                          {sect("آخری خریداریاں — Last 5 purchases (any vendor)", hd.purchases, true)}
+                                        </>
+                                      ) : (
+                                        <>
+                                          {sect("اس وینڈر سے آخری خریداری — Last 5 from this vendor", hd.partyPurchases, false)}
+                                          {sect("آخری خریداریاں — Last 5 purchases (any vendor)", hd.purchases, true)}
+                                        </>
+                                      )}
+                                    </div>
+                                  </>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })()}
+                        </>
                       );
                     })}
                   </tbody>
@@ -771,16 +879,38 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
               <Btn small tone="ghost" onClick={() => jumpToDoc(viewQ)}>Search</Btn>
             </span>
           </div>
+          <div className="no-print mb-2 flex flex-wrap items-center gap-1">
+            <span className="text-[11px] font-bold text-slate-500">🖨 Print format:</span>
+            {(["A4", "A5", "Thermal"] as const).map((f) => (
+              <button key={f} type="button" onClick={() => { setPrintFmt(f); if (f === "Thermal") setViewKind("doc"); }}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold ${printFmt === f ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-300 bg-white text-slate-600 hover:bg-slate-50"}`}>{f}</button>
+            ))}
+            <span className="text-[11px] text-slate-400">PDF = Direct Print → Save as PDF · تمام فارمیٹ اردو+English</span>
+          </div>
           {viewKind === "challan" && view.document.docType !== "ADJ" ? (
-            <ChallanPrint view={view} partyName={partyName(view.document.partyId)} ctx={printCtx} />
+            <ChallanPrint view={view} partyName={partyName(view.document.partyId)} partyUrdu={partyUrdu(view.document.partyId)} itemUrduOf={itemUrduOf} ctx={printCtx} />
+          ) : printFmt === "Thermal" ? (
+            <ThermalInvoicePrint
+              view={view}
+              docTitle={DOC_PRINT_TITLE[view.document.docType] ?? title.toUpperCase()}
+              partyLabel={docType === "PO" || docType === "PINV" || docType === "PRET" ? "Vendor" : "Customer"}
+              partyName={partyName(view.document.partyId)}
+              partyUrdu={partyUrdu(view.document.partyId)}
+              salesmanName={smData?.rows.find((x) => String(x.id) === String(view.document.salesmanId ?? ""))?.name ?? ""}
+              ctx={printCtx}
+              itemUrduOf={itemUrduOf}
+            />
           ) : (
           <DocumentPrint
             view={view}
             docTitle={DOC_PRINT_TITLE[view.document.docType] ?? title.toUpperCase()}
             partyLabel={docType === "PO" || docType === "PINV" || docType === "PRET" ? "Vendor" : "Customer"}
             partyName={partyName(view.document.partyId)}
+            partyUrdu={partyUrdu(view.document.partyId)}
             salesmanName={smData?.rows.find((x) => String(x.id) === String(view.document.salesmanId ?? ""))?.name ?? ""}
             ctx={printCtx}
+            itemUrduOf={itemUrduOf}
+            compact={printFmt === "A5"}
           />
           )}
 
@@ -834,6 +964,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
             <div className="flex gap-2">
               <Btn tone="ghost" onClick={() => window.print()}>🖨️ Direct Print</Btn>
               <Btn tone="ghost" onClick={() => window.print()}>📄 Save as PDF</Btn>
+              <Btn tone="ghost" onClick={exportViewExcel}>⬇️ Excel</Btn>
               <Btn tone="success" onClick={() => { setView(null); resetForm(); }}>+ New</Btn>
               <Btn onClick={() => setView(null)}>Close</Btn>
             </div>
@@ -851,10 +982,12 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
    bilty/driver record when present.
 ------------------------------------------------------------------- */
 function ChallanPrint({
-  view, partyName, ctx,
+  view, partyName, partyUrdu = "", itemUrduOf, ctx,
 }: {
   view: { document: Doc; lines: DocLine[] };
   partyName: string;
+  partyUrdu?: string;
+  itemUrduOf: (itemId?: number | null) => string;
   ctx: PrintContext;
 }) {
   const d = view.document;
@@ -905,6 +1038,7 @@ function ChallanPrint({
       <div className="mt-3 grid gap-3 md:grid-cols-[1fr_240px]">
         <div className={`${b} p-2 text-[12px]`}>
           <div className="flex gap-2"><span className="w-24 font-bold">Party</span><span>:</span><b className="uppercase">{dispName}</b></div>
+          {!cust && partyUrdu && <div className="flex gap-2"><span className="w-24" /><span>:</span><span>{partyUrdu}</span></div>}
           {(cust ? dispAddr : "") && <div className="flex gap-2"><span className="w-24">Address</span><span>:</span><span>{dispAddr}</span></div>}
           {(d.biltyNo || d.biltyDate || d.driverName || d.driverPhone) && (
             <div className="flex flex-wrap gap-x-4">
@@ -940,7 +1074,7 @@ function ChallanPrint({
           {lines.map((l, i) => (
             <tr key={i}>
               <td className={`${cell} text-center`}>{i + 1}</td>
-              <td className={cell}><div className="font-semibold uppercase">{l.description || "—"}</div></td>
+              <td className={cell}><div className="font-semibold uppercase">{l.description || "—"}</div>{itemUrduOf(l.itemId) && <div className="text-[11px] text-slate-600">{itemUrduOf(l.itemId)}</div>}</td>
               <td className={`${cell} text-right font-semibold`}>{l.qty}</td>
               <td className={`${cell} text-center`}>{l.unit || "—"}</td>
             </tr>
@@ -963,6 +1097,82 @@ function ChallanPrint({
 }
 
 /* ------------------------------------------------------------------
+   Thermal (80mm) invoice print — bilingual, monospace receipt style.
+------------------------------------------------------------------- */
+function ThermalInvoicePrint({
+  view, docTitle, partyLabel, partyName, partyUrdu, salesmanName, ctx, itemUrduOf,
+}: {
+  view: { document: Doc; lines: DocLine[] };
+  docTitle: string; partyLabel: string; partyName: string; partyUrdu: string; salesmanName: string;
+  ctx: PrintContext; itemUrduOf: (itemId?: number | null) => string;
+}) {
+  const d = view.document;
+  const lines = view.lines;
+  const docDate = new Date(d.date);
+  const dateStr = `${String(docDate.getDate()).padStart(2, "0")}-${String(docDate.getMonth() + 1).padStart(2, "0")}-${docDate.getFullYear()}`;
+  const cust = isWalkinDoc(d);
+  const net = lines.reduce((a, l) => a + (l.adjDirection === "out" ? -num(l.amount) : num(l.amount)), 0);
+  const totST = lines.reduce((a, l) => a + num(l.salesTax), 0);
+  const totQty = lines.reduce((a, l) => a + num(l.qty), 0);
+  const charges = num(d.transportCharges) + num(d.laborCharges);
+  const grand = num(d.grandTotal) || r2(net + totST + num(d.furtherTax) + charges - num(d.aitAmount));
+  const sep = <div className="border-t border-dashed border-slate-900 my-1.5" />;
+  const dispParty = cust ? (d.walkinName || "WALK-IN CUSTOMER") : partyName;
+  return (
+    <div className="print-area mx-auto w-full max-w-[330px] bg-white p-3 font-mono text-[12px] leading-tight text-slate-900">
+      <div className="text-center">
+        <div className="text-[15px] font-extrabold">{ctx.companyName}</div>
+        {ctx.branchName && <div className="text-[11px] font-bold">{ctx.branchName}{ctx.isHeadOffice ? " (Head Office)" : ""}</div>}
+        {ctx.address && <div className="text-[10px]">{ctx.address}</div>}
+        <div className="text-[10px]">{[ctx.phone, ctx.email].filter(Boolean).join(" · ")}</div>
+        <div className="text-[10px] font-semibold">{[ctx.ntn ? `NTN: ${ctx.ntn}` : null, ctx.strn ? `STRN: ${ctx.strn}` : null].filter(Boolean).join("  ")}</div>
+      </div>
+      {sep}
+      <div className="text-center text-[14px] font-extrabold tracking-wide">{docTitle}</div>
+      <div className="flex justify-between"><span>{d.docNo}</span><span>{dateStr}</span></div>
+      {sep}
+      <div><span className="font-bold">{partyLabel}:</span> <b>{dispParty}</b></div>
+      {!cust && partyUrdu && <div>{partyUrdu}</div>}
+      {(d.walkinPhone || partyUrdu) && <div className="text-[11px]">{d.walkinPhone ?? ""}</div>}
+      <div className="flex justify-between text-[11px]"><span>Items: {lines.length} · Qty: {Math.round(totQty * 100) / 100}</span>{salesmanName && <span>Salesman: {salesmanName}</span>}</div>
+      {sep}
+      {lines.map((l, i) => {
+        const amt = l.adjDirection === "out" ? -num(l.amount) : num(l.amount);
+        return (
+          <div key={i} className="mb-1">
+            <div className="flex justify-between gap-2"><span className="font-bold uppercase">{l.description || "—"}</span><span>{money(amt)}</span></div>
+            {itemUrduOf(l.itemId) && <div className="text-[11px] text-slate-700">{itemUrduOf(l.itemId)}</div>}
+            <div className="flex justify-between text-[11px] text-slate-600">
+              <span>{num(l.qty)} {l.unit || ""} × {money(num(l.rate))}{num(l.discountPct) ? ` · Disc ${num(l.discountPct)}%` : ""}</span>
+              {num(l.salesTax) > 0 && <span>ST {money(num(l.salesTax))}</span>}
+            </div>
+          </div>
+        );
+      })}
+      {sep}
+      <div className="flex justify-between"><span>Net Total</span><span>{money(net)}</span></div>
+      {totST > 0 && <div className="flex justify-between"><span>Sales Tax</span><span>{money(totST)}</span></div>}
+      {num(d.furtherTax) > 0 && <div className="flex justify-between"><span>Further Tax</span><span>{money(num(d.furtherTax))}</span></div>}
+      {num(d.transportCharges) > 0 && <div className="flex justify-between"><span>Transport</span><span>{money(num(d.transportCharges))}</span></div>}
+      {num(d.laborCharges) > 0 && <div className="flex justify-between"><span>Labor</span><span>{money(num(d.laborCharges))}</span></div>}
+      {num(d.aitAmount) > 0 && <div className="flex justify-between"><span>Less AIT u/s 153</span><span>-{money(num(d.aitAmount))}</span></div>}
+      <div className="mt-0.5 flex justify-between border-y border-slate-900 py-0.5 text-[14px] font-extrabold"><span>GRAND TOTAL</span><span>{money(grand)}</span></div>
+      <div className="text-center text-[10px] italic">{(grand < 0 ? "LESS " : "") + amountInWords(Math.abs(grand)).toUpperCase()} ONLY</div>
+      {num(d.paidAmount) > 0 && <div className="flex justify-between"><span>Paid ({d.paymentMode})</span><span>{money(num(d.paidAmount))}</span></div>}
+      {(d.biltyNo || d.driverName) && (
+        <div className="mt-1 text-[11px]">
+          {d.biltyNo && <div>Bilty #: {d.biltyNo}{d.biltyDate ? ` · ${String(d.biltyDate).slice(0, 10)}` : ""}</div>}
+          {d.driverName && <div>Driver: {d.driverName}{d.driverPhone ? ` · ${d.driverPhone}` : ""}</div>}
+        </div>
+      )}
+      {sep}
+      <div className="mt-6 flex justify-between text-[10px]"><span className="border-t border-slate-900 pt-0.5">Signature</span><span>شکریہ!</span></div>
+      <div className="mt-1 text-center text-[10px]">— Thank you —</div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------
    Trade-style document print (Invoice / Quotation / Order / Return).
    Company + Branch at top with address & tax registration, customer /
    vendor box, right-hand document-number box, and a line grid carrying
@@ -970,10 +1180,12 @@ function ChallanPrint({
    are printed only when they carry a value.
 ------------------------------------------------------------------- */
 function DocumentPrint({
-  view, docTitle, partyLabel, partyName, salesmanName, ctx,
+  view, docTitle, partyLabel, partyName, partyUrdu = "", salesmanName, ctx, itemUrduOf, compact = false,
 }: {
   view: { document: Doc; lines: DocLine[] };
-  docTitle: string; partyLabel: string; partyName: string; salesmanName: string; ctx: PrintContext;
+  docTitle: string; partyLabel: string; partyName: string; partyUrdu?: string; salesmanName: string; ctx: PrintContext;
+  itemUrduOf: (itemId?: number | null) => string;
+  compact?: boolean;
 }) {
   const lines = view.lines as unknown as PrintLine[];
   const d = view.document;
@@ -1002,11 +1214,11 @@ function DocumentPrint({
   const grand = Number(d.grandTotal ?? 0) || r2(netTotal - totAIT);
 
   const b = "border border-slate-900";
-  const cell = `${b} px-1.5 py-1 align-top`;
+  const cell = compact ? `${b} px-1 py-0.5 align-top` : `${b} px-1.5 py-1 align-top`;
   const cust = isWalkinDoc(d);
 
   return (
-    <div className="print-area mx-auto w-full max-w-[1050px] bg-white p-5 font-sans text-slate-900">
+    <div className={compact ? "print-area mx-auto w-full max-w-[760px] bg-white p-3 font-sans text-slate-900" : "print-area mx-auto w-full max-w-[1050px] bg-white p-5 font-sans text-slate-900"}>
       {/* ---- Letterhead: brand mark + company + branch + address, title at right ---- */}
       <div className="flex items-start justify-between gap-4">
         <div className="flex items-start gap-3">
@@ -1042,6 +1254,7 @@ function DocumentPrint({
       <div className="mt-3 grid gap-3 md:grid-cols-[1fr_240px]">
         <div className={`${b} p-2 text-[12px]`}>
           <div className="flex gap-2"><span className="w-20 font-bold">{partyLabel}</span><span className="font-bold">:</span><b className="uppercase">{cust ? d.walkinName || "WALK-IN CUSTOMER" : partyName}</b></div>
+          {!cust && partyUrdu && <div className="flex gap-2"><span className="w-20" /><span>:</span><span>{partyUrdu}</span></div>}
           <div className="flex gap-2"><span className="w-20">Address</span><span>:</span><span>{[d.walkinAddress, d.walkinCity].filter(Boolean).join(", ") || " "}</span></div>
           <div className="flex gap-2"><span className="w-20">Phone</span><span>:</span><span>{d.walkinPhone || " "}</span></div>
           <div className="flex gap-2"><span className="w-20">Project</span><span>:</span><span>{d.notes ? d.notes.slice(0, 40) : " "}</span></div>
@@ -1093,6 +1306,7 @@ function DocumentPrint({
                 <td className={`${cell} text-center`}>{i + 1}</td>
                 <td className={cell}>
                   <div className="font-semibold uppercase">{l.description || "—"}</div>
+                  {itemUrduOf(l.itemId) && <div className="text-[11px] text-slate-600">{itemUrduOf(l.itemId)}</div>}
                   {l.taxExempt && <div className="text-[10px] italic text-slate-500">Exempt supply (6th Sch.)</div>}
                 </td>
                 <td className={`${cell} text-right`}>{l.qty}</td>

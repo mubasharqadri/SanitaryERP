@@ -3,7 +3,7 @@ import { useState } from "react";
 import { api, useApi, PageHead, Btn, Card, Field, inputCls, SearchInput, Table, Badge, Modal, money, useToast, MultiFileUploader, PicUploader } from "@/components/erp";
 
 export type Party = {
-  id: number; type: string; name: string; cnic: string | null; ntn: string | null; strn: string | null;
+  id: number; type: string; name: string; nameUrdu?: string | null; cnic: string | null; ntn: string | null; strn: string | null;
   phone: string | null; mobile: string | null; email: string | null; area: string | null; city: string | null;
   province: string | null; filerStatus: string; salesTaxRegistered: boolean;
   contactPerson?: string | null; contactPic: string | null; documents: string | null;
@@ -11,7 +11,8 @@ export type Party = {
   outstanding: number; invoiced: number; returned: number; settled: number; siteCount: number;
 };
 
-const EMPTY = { name: "", cnic: "", ntn: "", strn: "", phone: "", mobile: "", contactPerson: "", email: "", area: "", city: "", province: "Punjab", filerStatus: "filer", salesTaxRegistered: false, contactPic: "", documents: "", openingBalance: 0, creditLimit: 0, salesmanId: "", active: true };
+const EMPTY = { name: "", nameUrdu: "", cnic: "", ntn: "", strn: "", phone: "", mobile: "", contactPerson: "", email: "", area: "", city: "", province: "Punjab", filerStatus: "filer", salesTaxRegistered: false, contactPic: "", documents: "", openingBalance: 0, creditLimit: 0, salesmanId: "", active: true };
+const GEO_PROVINCE_TO_PARTY: Record<string, string> = { "Khyber Pakhtunkhwa": "KPK", "Azad Jammu & Kashmir": "AJK", "Islamabad": "ICT" };
 const PROVINCES = ["Punjab", "Sindh", "KPK", "Balochistan", "ICT", "Gilgit-Baltistan", "AJK", "Other"];
 
 const okNTN = (v: string) => !v || /^\d{7}-\d$/.test(v.trim());
@@ -22,6 +23,7 @@ const FILER_LABEL: Record<string, string> = { filer: "Filer ✓", late_filer: "L
 export function PartyManager({ type, title, icon }: { type: "customer" | "vendor"; title: string; icon: string }) {
   const { data, loading, reload } = useApi<{ parties: Party[] }>(`/api/parties?type=${type}`);
   const { data: smData } = useApi<{ rows: Array<{ id: number; name: string }> }>("/api/admin?entity=salesmen");
+  const { data: cityData } = useApi<{ cities: Array<{ id: number; name: string; province: string | null; active: boolean }> }>("/api/cities");
   const [q, setQ] = useState("");
   const [show, setShow] = useState(false);
   const [edit, setEdit] = useState<Party | null>(null);
@@ -31,7 +33,11 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
   const { msg, setMsg, toast } = useToast();
   const set = (k: string, v: unknown) => setForm((f) => ({ ...f, [k]: v }));
 
-  const list = (data?.parties ?? []).filter((p) => !q || (p.name + p.city + p.phone).toLowerCase().includes(q.toLowerCase()));
+  const list = (data?.parties ?? []).filter((p) => !q || (p.name + (p.nameUrdu ?? "") + p.city + p.phone).toLowerCase().includes(q.toLowerCase()));
+  const cityOptions = cityData?.cities ?? [];
+  const selectedCityRec = cityOptions.find((c) => c.name === String(form.city ?? ""));
+  const { data: areaData } = useApi<{ areas: Array<{ id: number; name: string; active: boolean }> }>(selectedCityRec ? `/api/cities?cityId=${selectedCityRec.id}` : "/api/cities?cityId=0");
+  const areaOptions = areaData?.areas ?? [];
 
   async function save() {
     if (!form.name) return setMsg("!Name is required");
@@ -60,7 +66,7 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
 
   function toForm(p: Party): Record<string, unknown> {
     return {
-      name: p.name, cnic: p.cnic ?? "", ntn: p.ntn ?? "", strn: p.strn ?? "", phone: p.phone ?? "",
+      name: p.name, nameUrdu: p.nameUrdu ?? "", cnic: p.cnic ?? "", ntn: p.ntn ?? "", strn: p.strn ?? "", phone: p.phone ?? "",
       mobile: p.mobile ?? "", email: p.email ?? "", area: p.area ?? "", city: p.city ?? "",
       province: p.province ?? "Punjab", filerStatus: p.filerStatus ?? "filer", salesTaxRegistered: !!p.salesTaxRegistered,
       contactPerson: p.contactPerson ?? "", contactPic: p.contactPic ?? "", documents: p.documents ?? "",
@@ -85,7 +91,7 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
                   ) : "👤"}
                 </div>
               </td>
-              <td className="px-3 py-2 font-medium">{p.name}</td>
+              <td className="px-3 py-2 font-medium">{p.name}{p.nameUrdu ? <div className="text-xs font-normal text-slate-500">{p.nameUrdu}</div> : null}</td>
               <td className="px-3 py-2 text-slate-500">{p.city ?? "—"}{p.area ? ` · ${p.area}` : ""}</td>
               <td className="px-3 py-2 whitespace-nowrap">
                 <Badge tone={p.filerStatus === "filer" ? "green" : p.filerStatus === "late_filer" ? "amber" : "red"}>{FILER_LABEL[p.filerStatus] ?? p.filerStatus}</Badge>{" "}
@@ -109,6 +115,7 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
           <div className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Name *"><input className={inputCls} value={String(form.name)} onChange={(e) => set("name", e.target.value)} /></Field>
+              <Field label="Name (اردو)"><input className={inputCls} dir="rtl" value={String(form.nameUrdu ?? "")} onChange={(e) => set("nameUrdu", e.target.value)} placeholder="نام اردو میں" /></Field>
               <Field label="Salesman"><select className={inputCls} value={String(form.salesmanId)} onChange={(e) => set("salesmanId", e.target.value)}>
                 <option value="">— None —</option>{(smData?.rows ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select></Field>
@@ -119,8 +126,16 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
               <Field label="Phone"><input className={inputCls} value={String(form.phone)} onChange={(e) => set("phone", e.target.value)} /></Field>
               <Field label="Mobile"><input className={inputCls} value={String(form.mobile)} onChange={(e) => set("mobile", e.target.value)} /></Field>
               <Field label="Contact Person"><input className={inputCls} value={String(form.contactPerson ?? "")} onChange={(e) => set("contactPerson", e.target.value)} placeholder="e.g. Ahmed Raza" /></Field>
-              <Field label="Area"><input className={inputCls} value={String(form.area)} onChange={(e) => set("area", e.target.value)} /></Field>
-              <Field label="City"><input className={inputCls} value={String(form.city)} onChange={(e) => set("city", e.target.value)} /></Field>
+              <Field label="City"><select className={inputCls} value={String(form.city)} onChange={(e) => { const cn = e.target.value; const rec = cityOptions.find((c) => c.name === cn); set("city", cn); set("area", ""); if (rec?.province) set("province", GEO_PROVINCE_TO_PARTY[rec.province] ?? rec.province); }}>
+                <option value="">— Select city —</option>
+                {String(form.city) && !cityOptions.some((c) => c.name === String(form.city)) ? <option value={String(form.city)}>{String(form.city)}</option> : null}
+                {cityOptions.map((c) => <option key={c.id} value={c.name}>{c.name}{c.province ? ` — ${c.province}` : ""}</option>)}
+              </select></Field>
+              <Field label="Area"><select className={inputCls} value={String(form.area)} onChange={(e) => set("area", e.target.value)}>
+                <option value="">— Select area —</option>
+                {String(form.area) && !areaOptions.some((a) => a.name === String(form.area)) ? <option value={String(form.area)}>{String(form.area)}</option> : null}
+                {areaOptions.map((a) => <option key={a.id} value={a.name}>{a.name}</option>)}
+              </select></Field>
               <Field label="Province"><select className={inputCls} value={String(form.province)} onChange={(e) => set("province", e.target.value)}>
                 {PROVINCES.map((p) => <option key={p} value={p}>{p}</option>)}
               </select></Field>

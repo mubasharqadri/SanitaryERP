@@ -2,9 +2,9 @@
 import { useMemo, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, inputCls, money, Badge, Modal, FbrStatusBadge, useToast, usePrintContext } from "@/components/erp";
 
-type Item = { id: number; code: string; barcode: string | null; name: string; category: string; salePrice: string; unit: string; stock: number };
+type Item = { id: number; code: string; barcode: string | null; name: string; nameUrdu?: string | null; category: string; salePrice: string; unit: string; stock: number };
 type CartLine = { item: Item; qty: number };
-type Party = { id: number; name: string; filerStatus: string; salesTaxRegistered: boolean };
+type Party = { id: number; name: string; nameUrdu?: string | null; filerStatus: string; salesTaxRegistered: boolean };
 
 const CAT_EMOJI: Record<string, string> = { "Sanitary Ware": "🚽", Tiles: "🧱", "Brass Fittings": "🔧", Accessories: "🧰", General: "📦" };
 
@@ -212,9 +212,13 @@ export default function PosPage() {
             <div className="my-2 border-t border-dashed" />
             <div>Bill: <b>{receipt.docNo}</b></div>
             <div>Date: {new Date().toLocaleString()} · {receipt.mode}</div>
+            {(() => { const pr = (partyData?.parties ?? []).find((x) => String(x.id) === partyId); return pr ? <div>Customer: <b>{pr.name}</b>{pr.nameUrdu ? <div>{pr.nameUrdu}</div> : null}</div> : null; })()}
             <div className="my-2 border-t border-dashed" />
             {receipt.lines.map((l) => (
-              <div key={l.item.id} className="flex justify-between"><span>{l.item.name} ×{l.qty}</span><span>{money(l.qty * Number(l.item.salePrice))}</span></div>
+              <div key={l.item.id}>
+                <div className="flex justify-between"><span>{l.item.name} ×{l.qty}</span><span>{money(l.qty * Number(l.item.salePrice))}</span></div>
+                {l.item.nameUrdu ? <div className="text-[11px] text-slate-600">{l.item.nameUrdu}</div> : null}
+              </div>
             ))}
             <div className="my-2 border-t border-dashed" />
             <div className="flex justify-between"><span>Subtotal</span><span>{money(receipt.subtotal)}</span></div>

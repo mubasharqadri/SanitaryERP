@@ -210,6 +210,118 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true });
   }
 
+  // ---- Edit a saved recovery sheet: adjust amounts/promises per entry ----
+  if (action === "sheet-update") {
+    const sheetId = Number(body.sheetId);
+    const upd = (body.entries ?? []) as Array<{ entryId: number; amount?: number; promiseDate?: string | null; promiseAmount?: number | null }>;
+    if (!sheetId || !upd.length) return NextResponse.json({ error: "sheetId and entries are required" }, { status: 400 });
+    const scope = scopedWhere(su, recoverySheets.companyId, recoverySheets.branchId, { allowCompanyWide: true });
+    const sheetRows = await db.select().from(recoverySheets).where(and(eq(recoverySheets.id, sheetId), scope)).limit(1);
+    if (!sheetRows[0]) return NextResponse.json({ error: "Sheet not found" }, { status: 404 });
+    const sheet = sheetRows[0];
+    const result = await db.transaction(async (tx) => {
+      const cashId = await accountIdByCode("1001", tx);
+      const recvId = await accountIdByCode("1100", tx);
+      if (!cashId || !recvId) throw new Error("Missing system account: 1001 / 1100");
+      const allEntries = await tx.select().from(recoveryEntries).where(eq(recoveryEntries.sheetId, sheetId));
+      const byId = new Map(allEntries.map((e) => [e.id, e]));
+      const promScope = scopedWhere(su, paymentPromises.companyId, paymentPromises.branchId, { allowCompanyWide: true });
+      for (const u of upd) {
+        const entry = byId.get(Number(u.entryId));
+        if (!entry) continue;
+        const amount = round2(num(u.amount));
+        const promiseDate = u.promiseDate ? String(u.promiseDate).slice(0, 10) : null;
+        const promiseAmount = u.promiseAmount != null && String(u.promiseAmount) !== "" ? round2(num(u.promiseAmount)) : null;
+        let voucherDbId = entry.voucherId;
+        // --- voucher adjustment (create / update / cancel) ---
+        if (amount > 0) {
+          if (voucherDbId) {
+            const v = (await tx.select().from(vouchers).where(eq(vouchers.id, voucherDbId)).limit(1))[0];
+            if (v && v.status !== "Cancelled") {
+              await tx.update(vouchers).set({ totalDebit: String(amount), totalCredit: String(amount) }).where(eq(vouchers.id, voucherDbId));
+              const vlines = await tx.select().from(voucherLines).where(eq(voucherLines.voucherId, voucherDbId));
+              for (const l of vlines) {
+                if (num(l.debit) > 0) await tx.update(voucherLines).set({ debit: String(amount) }).where(eq(voucherLines.id, l.id));
+                if (num(l.credit) > 0) await tx.update(voucherLines).set({ credit: String(amount) }).where(eq(voucherLines.id, l.id));
+              }
+            } else voucherDbId = null;
+          }
+          if (!voucherDbId) {
+            const vNo = await nextVoucherNo("CRV", String(sheet.date).slice(0, 10), tx);
+            const vRows = await tx.insert(vouchers).values({
+              voucherType: "CRV", voucherNo: vNo, date: String(sheet.date).slice(0, 10),
+              narration: `Recovery (edit) — Sheet #${sheetId}`,
+              partyId: entry.partyId, companyId: sheet.companyId, branchId: sheet.branchId,
+              createdBy: user.id, totalDebit: String(amount), totalCredit: String(amount),
+              flow: "in", kind: "receipt", paymentMode: "cash",
+            }).returning();
+            await tx.insert(voucherLines).values([
+              { voucherId: vRows[0].id, accountId: cashId, debit: String(amount), credit: "0", narration: "Cash received (recovery edit)", partyId: null },
+              { voucherId: vRows[0].id, accountId: recvId, debit: "0", credit: String(amount), narration: "Receivable settled (recovery edit)", partyId: entry.partyId },
+            ]);
+            voucherDbId = vRows[0].id;
+          }
+        } else if (voucherDbId) {
+          await tx.update(vouchers).set({ status: "Cancelled" }).where(eq(vouchers.id, voucherDbId));
+        }
+        // --- promise adjustment (create / update / cancel) ---
+        let promiseDbId = entry.promiseId;
+        if (promiseDate) {
+          if (promiseDbId) {
+            await tx.update(paymentPromises).set({
+              promisedDate: promiseDate,
+              amount: promiseAmount != null ? String(promiseAmount) : undefined,
+              status: "open", updatedAt: new Date(),
+            }).where(and(eq(paymentPromises.id, promiseDbId), promScope));
+          } else {
+            const pr = await tx.insert(paymentPromises).values({
+              partyId: entry.partyId, voucherId: voucherDbId, direction: "receivable",
+              promisedDate: promiseDate, amount: promiseAmount != null ? String(promiseAmount) : null,
+              note: `Recovery promise (edit) — Sheet #${sheetId}`,
+              companyId: sheet.companyId, branchId: sheet.branchId, createdBy: user.id,
+            }).returning();
+            promiseDbId = pr[0].id;
+          }
+        } else if (promiseDbId) {
+          await tx.update(paymentPromises).set({ status: "cancelled", updatedAt: new Date() })
+            .where(and(eq(paymentPromises.id, promiseDbId), promScope));
+        }
+        await tx.update(recoveryEntries).set({
+          collectedAmount: String(amount), promiseDate,
+          promiseAmount: promiseDate ? (promiseAmount != null ? String(promiseAmount) : entry.promiseAmount) : null,
+          voucherId: voucherDbId, promiseId: promiseDbId,
+        }).where(eq(recoveryEntries.id, entry.id));
+      }
+      // recompute sheet totals from final entries
+      const finalEntries = await tx.select().from(recoveryEntries).where(eq(recoveryEntries.sheetId, sheetId));
+      let collected = 0, promiseCount = 0, entryCount = 0;
+      for (const e of finalEntries) {
+        let active = false;
+        if (num(e.collectedAmount) > 0) {
+          if (e.voucherId) {
+            const v = (await tx.select({ status: vouchers.status }).from(vouchers).where(eq(vouchers.id, e.voucherId)).limit(1))[0];
+            if (v && v.status !== "Cancelled") { collected = round2(collected + num(e.collectedAmount)); active = true; }
+          } else active = true;
+        }
+        if (e.promiseDate) {
+          let pOpen = true;
+          if (e.promiseId) {
+            const pr = (await tx.select({ status: paymentPromises.status }).from(paymentPromises).where(eq(paymentPromises.id, e.promiseId)).limit(1))[0];
+            pOpen = !!pr && pr.status === "open";
+          }
+          if (pOpen) promiseCount++;
+          active = active || pOpen;
+        }
+        if (active) entryCount++;
+      }
+      await tx.update(recoverySheets).set({ collectedAmount: String(collected), promiseCount, entryCount }).where(eq(recoverySheets.id, sheetId));
+      await audit(user.id, user.username, "update", "recovery_sheets", String(sheetId), { action: "sheet-update", collected, promiseCount }, tx);
+      return { collected, promiseCount, entryCount };
+    }).catch((e) => ({ error: e instanceof Error ? e.message : "Update failed" } as const));
+    if ("error" in result) return NextResponse.json({ error: result.error }, { status: 400 });
+    return NextResponse.json({ ok: true, ...result });
+  }
+
   // ---- Save a recovery day sheet: receipts + promises in one posting ----
   const salesmanId = Number(body.salesmanId);
   const date = String(body.date || todayISO()).slice(0, 10);
@@ -266,6 +378,7 @@ export async function POST(req: Request) {
       if (amount <= 0 && !promiseDate) continue;
       entryCount++;
       let voucherNo: string | null = null;
+      let voucherDbId: number | null = null;
       if (amount > 0) {
         const vNo = await nextVoucherNo("CRV", date, tx);
         const vRows = await tx.insert(vouchers).values({
@@ -280,25 +393,29 @@ export async function POST(req: Request) {
           { voucherId: vRows[0].id, accountId: recvId, debit: "0", credit: String(amount), narration: "Receivable settled (recovery)", partyId: party.id },
         ]);
         voucherNo = vNo;
+        voucherDbId = vRows[0].id;
         collected = round2(collected + amount);
       }
       let promiseAmount: number | null = null;
+      let promiseId: number | null = null;
       if (promiseDate) {
         promiseAmount = e.promiseAmount !== undefined && String(e.promiseAmount) !== "" && e.promiseAmount != null
           ? round2(num(e.promiseAmount))
           : round2(Math.max(0, (outstandingMap[party.id] ?? 0) - amount));
-        await tx.insert(paymentPromises).values({
-          partyId: party.id, voucherId: null, direction: "receivable",
+        const prRows = await tx.insert(paymentPromises).values({
+          partyId: party.id, voucherId: voucherDbId, direction: "receivable",
           promisedDate: promiseDate, amount: String(promiseAmount),
           note: e.note ? String(e.note) : `Recovery promise via ${salesman.name}`,
           companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
-        });
+        }).returning();
+        promiseId = prRows[0].id;
         promiseCount++;
       }
       await tx.insert(recoveryEntries).values({
         sheetId: sheet.id, partyId: party.id,
         collectedAmount: String(amount),
         promiseDate, promiseAmount: promiseAmount != null ? String(promiseAmount) : null,
+        voucherId: voucherDbId, promiseId,
       });
       results.push({ partyId: party.id, partyName: party.name, amount, balanceBefore: outstandingMap[party.id] ?? 0, voucherNo, promiseDate, promiseAmount });
     }
