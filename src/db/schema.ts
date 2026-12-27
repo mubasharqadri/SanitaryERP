@@ -138,6 +138,9 @@ export const salesmen = pgTable(
     phone: varchar("phone", { length: 40 }),
     area: varchar("area", { length: 120 }),
     commissionRate: numeric("commission_rate", { precision: 8, scale: 3 }).notNull().default("0"),
+    joiningDate: date("joining_date"),
+    leftDate: date("left_date"),
+    leftReason: varchar("left_reason", { length: 200 }),
     companyId: integer("company_id").references(() => companies.id, { onDelete: "set null" }),
     branchId: integer("branch_id").references(() => branches.id, { onDelete: "set null" }),
     active: boolean("active").notNull().default(true),
@@ -212,6 +215,7 @@ export const parties = pgTable(
     id: serial("id").primaryKey(),
     type: varchar("type", { length: 20 }).notNull(),
     name: varchar("name", { length: 160 }).notNull(),
+    nameUrdu: varchar("name_urdu", { length: 200 }),
     cnic: varchar("cnic", { length: 30 }),
     ntn: varchar("ntn", { length: 40 }),
     strn: varchar("strn", { length: 40 }),
@@ -283,6 +287,7 @@ export const items = pgTable(
     code: varchar("code", { length: 40 }).notNull(),
     barcode: varchar("barcode", { length: 60 }),
     name: varchar("name", { length: 200 }).notNull(),
+    nameUrdu: varchar("name_urdu", { length: 200 }),
     category: varchar("category", { length: 80 }).notNull().default("General"),
     brand: varchar("brand", { length: 80 }),
     model: varchar("model", { length: 80 }),
@@ -655,11 +660,49 @@ export const recoveryEntries = pgTable(
     promiseDate: date("promise_date"),
     promiseAmount: numeric("promise_amount", { precision: 14, scale: 2 }),
     voucherId: integer("voucher_id").references(() => vouchers.id, { onDelete: "set null" }),
+    promiseId: integer("promise_id").references(() => paymentPromises.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [
     index("recentry_sheet_idx").on(t.sheetId),
     index("recentry_party_idx").on(t.partyId),
+  ],
+);
+
+/* ============ Geography: cities & areas (party/recovery masters) ============ */
+export const cities = pgTable(
+  "cities",
+  {
+    id: serial("id").primaryKey(),
+    name: varchar("name", { length: 120 }).notNull(),
+    province: varchar("province", { length: 60 }),
+    active: boolean("active").notNull().default(true),
+    companyId: integer("company_id").references(() => companies.id, { onDelete: "set null" }),
+    branchId: integer("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("cities_company_idx").on(t.companyId),
+    unique("cities_company_name_uq").on(t.companyId, t.name),
+  ],
+);
+
+export const areas = pgTable(
+  "areas",
+  {
+    id: serial("id").primaryKey(),
+    cityId: integer("city_id").notNull().references(() => cities.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 160 }).notNull(),
+    active: boolean("active").notNull().default(true),
+    companyId: integer("company_id").references(() => companies.id, { onDelete: "set null" }),
+    branchId: integer("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("areas_city_idx").on(t.cityId),
+    unique("areas_city_name_uq").on(t.cityId, t.name),
   ],
 );
 

@@ -4,13 +4,13 @@ import { api, useApi, PageHead, Btn, Field, inputCls, SearchInput, Table, Badge,
 import { UploadedImage } from "@/components/UploadedImage";
 
 type Item = {
-  id: number; code: string; barcode: string | null; name: string; category: string; brand: string | null;
+  id: number; code: string; barcode: string | null; name: string; nameUrdu?: string | null; category: string; brand: string | null;
   model: string | null; unit: string; size: string | null; color: string | null; design: string | null;
   origin: string; featured: boolean; costPrice: string; salePrice: string; reorderLevel: string;
   openingStock: string; hsCode: string | null; taxClass: string; taxRate: string; documents: string | null; pictures: string | null;
   active: boolean; stock: number; sold30: number; soldTotal: number;
 };
-const EMPTY = { code: "", barcode: "", name: "", category: "Sanitary Ware", brand: "", model: "", unit: "PCS", size: "", color: "", design: "", origin: "Local", featured: false, costPrice: 0, salePrice: 0, reorderLevel: 5, openingStock: 0, hsCode: "", taxClass: "standard", taxRate: 18, documents: "", pictures: "", warehouseId: "", active: true };
+const EMPTY = { code: "", barcode: "", name: "", nameUrdu: "", category: "Sanitary Ware", brand: "", model: "", unit: "PCS", size: "", color: "", design: "", origin: "Local", featured: false, costPrice: 0, salePrice: 0, reorderLevel: 5, openingStock: 0, hsCode: "", taxClass: "standard", taxRate: 18, documents: "", pictures: "", warehouseId: "", active: true };
 
 const TAX_LABEL: Record<string, string> = { standard: "Standard", reduced: "Reduced", zero: "Zero-rated", exempt: "Exempt" };
 
@@ -25,13 +25,13 @@ export default function ItemsPage() {
   const { msg, setMsg, toast } = useToast();
   const set = (k: string, v: unknown) => setForm((f) => ({ ...f, [k]: v }));
 
-  const list = (data?.items ?? []).filter((i) => !q || (i.name + i.code + (i.brand ?? "") + (i.color ?? "") + (i.hsCode ?? "")).toLowerCase().includes(q.toLowerCase()));
+  const list = (data?.items ?? []).filter((i) => !q || (i.name + (i.nameUrdu ?? "") + i.code + (i.brand ?? "") + (i.color ?? "") + (i.hsCode ?? "")).toLowerCase().includes(q.toLowerCase()));
 
   const [lastId, setLastId] = useState<number | null>(null);
   const [navQ, setNavQ] = useState("");
   function openItem(i: Item) {
     setEdit(i); setLastId(i.id);
-    setForm({ code: i.code, barcode: i.barcode ?? "", name: i.name, category: i.category, brand: i.brand ?? "", model: i.model ?? "", unit: i.unit, size: i.size ?? "", color: i.color ?? "", design: i.design ?? "", origin: i.origin, featured: i.featured, costPrice: Number(i.costPrice), salePrice: Number(i.salePrice), reorderLevel: Number(i.reorderLevel), openingStock: Number(i.openingStock), hsCode: i.hsCode ?? "", taxClass: i.taxClass ?? "standard", taxRate: Number(i.taxRate ?? 18), documents: i.documents ?? "", pictures: i.pictures ?? "", warehouseId: "", active: i.active });
+    setForm({ code: i.code, barcode: i.barcode ?? "", name: i.name, nameUrdu: i.nameUrdu ?? "", category: i.category, brand: i.brand ?? "", model: i.model ?? "", unit: i.unit, size: i.size ?? "", color: i.color ?? "", design: i.design ?? "", origin: i.origin, featured: i.featured, costPrice: Number(i.costPrice), salePrice: Number(i.salePrice), reorderLevel: Number(i.reorderLevel), openingStock: Number(i.openingStock), hsCode: i.hsCode ?? "", taxClass: i.taxClass ?? "standard", taxRate: Number(i.taxRate ?? 18), documents: i.documents ?? "", pictures: i.pictures ?? "", warehouseId: "", active: i.active });
     setShow(true);
   }
   function navItem(dir: 1 | -1) {
@@ -83,7 +83,7 @@ export default function ItemsPage() {
                   <div className="h-8 w-8 shrink-0 overflow-hidden rounded-md border bg-slate-100 grid place-items-center text-xs">
                     {i.pictures ? <UploadedImage src={i.pictures.split(",")[0]} alt="" width={32} height={32} className="h-full w-full object-cover" /> : "📦"}
                   </div>
-                  <span>{i.name}</span>{i.featured && <span title="Featured">⭐</span>}
+                  <span>{i.name}{i.nameUrdu ? <span className="block text-xs font-normal text-slate-500">{i.nameUrdu}</span> : null}</span>{i.featured && <span title="Featured">⭐</span>}
                   {i.pictures && i.pictures.split(",").filter(Boolean).length > 1 && (
                     <span className="rounded bg-slate-100 px-1 text-[10px] font-bold text-slate-500">{i.pictures.split(",").filter(Boolean).length} 📷</span>
                   )}
@@ -122,6 +122,7 @@ export default function ItemsPage() {
               <Field label="Code *"><input className={inputCls} value={String(form.code)} onChange={(e) => set("code", e.target.value)} /></Field>
               <Field label="Barcode"><input className={inputCls} value={String(form.barcode)} onChange={(e) => set("barcode", e.target.value)} /></Field>
               <Field label="Name *"><input className={inputCls} value={String(form.name)} onChange={(e) => set("name", e.target.value)} /></Field>
+              <Field label="Name (اردو)"><input className={inputCls} dir="rtl" value={String(form.nameUrdu ?? "")} onChange={(e) => set("nameUrdu", e.target.value)} placeholder="آئٹم کا نام اردو میں" /></Field>
               <Field label="Category"><select className={inputCls} value={String(form.category)} onChange={(e) => set("category", e.target.value)}>
                 {["Sanitary Ware", "Tiles", "Brass Fittings", "Accessories", "General"].map((c) => <option key={c} value={c}>{c}</option>)}
               </select></Field>

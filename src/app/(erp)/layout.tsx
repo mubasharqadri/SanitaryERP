@@ -86,6 +86,8 @@ const NAV: Array<{ section: string; links: NavLink[] }> = [
       { href: "/settings/users", icon: "👤", label: "Users" },
       { href: "/settings/permissions", icon: "🔑", label: "Permissions" },
       { href: "/settings/salesmen", icon: "🧑‍💼", label: "Salesmen" },
+      { href: "/settings/cities", icon: "🏙️", label: "Cities" },
+      { href: "/settings/areas", icon: "📍", label: "Areas" },
       { href: "/settings/letterheads", icon: "🧾", label: "Letterheads" },
       { href: "/settings/companies", icon: "🏢", label: "Companies" },
       { href: "/settings/branches", icon: "🏬", label: "Branches" },
