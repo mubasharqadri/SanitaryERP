@@ -11,6 +11,18 @@ export default function SalesmenPage() {
   const [edit, setEdit] = useState<Sm | null>(null);
   const [form, setForm] = useState({ name: "", phone: "", area: "", commissionRate: 0, active: true, pictures: "", documents: "" });
   const { msg, setMsg, toast } = useToast();
+  const WEEKDAYS = ["اتوار Sunday", "پیر Monday", "منگل Tuesday", "بدھ Wednesday", "جمعرات Thursday", "جمعہ Friday", "ہفتہ Saturday"];
+  const [schedSm, setSchedSm] = useState("");
+  const { data: schedData, reload: reloadSched } = useApi<{ rows: Array<{ id: number; salesmanId: number | null; weekday: number; area: string | null; city: string | null; note: string | null }> }>(
+    schedSm ? `/api/recovery?view=schedules&salesmanId=${schedSm}` : "/api/recovery?view=schedules");
+  const [schedForm, setSchedForm] = useState({ weekday: "1", area: "", city: "", note: "" });
+  async function addSchedule() {
+    if (!schedSm) return setMsg("!پہلے Salesman منتخب کریں");
+    try {
+      await api("/api/recovery", { method: "POST", body: JSON.stringify({ action: "schedule-create", salesmanId: Number(schedSm), weekday: Number(schedForm.weekday), area: schedForm.area || undefined, city: schedForm.city || undefined, note: schedForm.note || undefined }) });
+      setSchedForm({ weekday: "1", area: "", city: "", note: "" }); reloadSched(); setMsg("Schedule محفوظ ہو گیا ✓");
+    } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Failed")); }
+  }
 
   async function save() {
     if (!form.name) return setMsg("!Name required");
@@ -55,6 +67,41 @@ export default function SalesmenPage() {
           <div className="mt-4 flex justify-end gap-2"><Btn tone="ghost" onClick={() => setShow(false)}>Cancel</Btn><Btn onClick={save}>Save</Btn></div>
         </Modal>
       )}
+      <div className="mt-6 rounded-2xl border bg-white p-4 shadow-sm">
+        <h3 className="font-bold">🤝 Recovery Schedule — دن کے حساب سے علاقہ/شہر</h3>
+        <p className="mb-3 text-xs text-slate-500">Salesman (جو recovery man بھی ہے) کو مقرر کریں کہ وہ کس دن کس علاقے/شہر میں وصولی کے لیے جائے گا۔ اس دن کی فہرست Accounts → Salesman Recovery پر خودکار بن جائے گی۔</p>
+        <div className="mb-3 flex flex-wrap items-end gap-2">
+          <label className="min-w-[200px] flex-1"><span className="mb-1 block text-[11px] font-semibold text-slate-500">Salesman</span>
+            <select className={inputCls} value={schedSm} onChange={(e) => setSchedSm(e.target.value)}>
+              <option value="">— تمام / منتخب کریں —</option>
+              {(data?.rows ?? []).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select></label>
+          <label><span className="mb-1 block text-[11px] font-semibold text-slate-500">دن</span>
+            <select className={inputCls} value={schedForm.weekday} onChange={(e) => setSchedForm({ ...schedForm, weekday: e.target.value })} style={{ width: "auto" }}>
+              {WEEKDAYS.map((d, i) => <option key={i} value={i}>{d}</option>)}
+            </select></label>
+          <label className="min-w-[140px] flex-1"><span className="mb-1 block text-[11px] font-semibold text-slate-500">علاقہ (Area)</span>
+            <input className={inputCls} value={schedForm.area} onChange={(e) => setSchedForm({ ...schedForm, area: e.target.value })} placeholder="e.g. Model Town" /></label>
+          <label className="min-w-[120px] flex-1"><span className="mb-1 block text-[11px] font-semibold text-slate-500">شہر (City)</span>
+            <input className={inputCls} value={schedForm.city} onChange={(e) => setSchedForm({ ...schedForm, city: e.target.value })} placeholder="e.g. Gujranwala" /></label>
+          <label className="min-w-[140px] flex-1"><span className="mb-1 block text-[11px] font-semibold text-slate-500">Note</span>
+            <input className={inputCls} value={schedForm.note} onChange={(e) => setSchedForm({ ...schedForm, note: e.target.value })} /></label>
+          <Btn onClick={addSchedule}>+ Schedule شامل کریں</Btn>
+        </div>
+        <Table head={["دن", "Area", "City", "Note", ""]}>
+          {(schedData?.rows ?? []).map((r) => (
+            <tr key={r.id}>
+              <td className="px-3 py-2 font-medium">{WEEKDAYS[r.weekday]}</td>
+              <td className="px-3 py-2">{r.area ?? "—"}</td>
+              <td className="px-3 py-2">{r.city ?? "—"}</td>
+              <td className="px-3 py-2 text-xs">{r.note ?? "—"}</td>
+              <td className="px-3 py-2 text-right"><button className="text-xs font-bold text-rose-600 hover:underline"
+                onClick={async () => { if (confirm("یہ schedule حذف کریں؟")) { await api("/api/recovery", { method: "POST", body: JSON.stringify({ action: "schedule-delete", id: r.id }) }); reloadSched(); } }}>Delete</button></td>
+            </tr>
+          ))}
+          {(schedData?.rows ?? []).length === 0 && <tr><td colSpan={5} className="px-3 py-6 text-center text-slate-400">ابھی کوئی schedule نہیں</td></tr>}
+        </Table>
+      </div>
       {toast}
     </div>
   );

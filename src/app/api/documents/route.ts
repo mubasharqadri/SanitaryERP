@@ -45,7 +45,24 @@ export async function GET(req: Request) {
     const d = await db.select().from(documents).where(and(eq(documents.id, Number(id)), scope));
     if (!d[0]) return NextResponse.json({ error: "Not found" }, { status: 404 });
     const lines = await db.select().from(documentLines).where(eq(documentLines.documentId, Number(id)));
-    return NextResponse.json({ document: d[0], lines });
+    // Delivery progress for orders converted (possibly partially) into invoices
+    let delivery: { lines: Array<{ lineId: number; description: string | null; ordered: number; delivered: number; remaining: number }>; invoices: Array<{ id: number; docNo: string; docType: string; date: string; grandTotal: string }> } | undefined;
+    if (["SO", "PO", "QUOT"].includes(d[0].docType)) {
+      const conv = await db.select().from(documents).where(and(eq(documents.convertedFromId, Number(id)), sql`${documents.status} != 'Cancelled'`)).orderBy(documents.date, documents.id);
+      if (conv.length) {
+        const cl = await db.select().from(documentLines).where(inArray(documentLines.documentId, conv.map((c) => c.id)));
+        const deliveredMap: Record<number, number> = {};
+        for (const l of cl) if (l.sourceLineId) deliveredMap[l.sourceLineId] = (deliveredMap[l.sourceLineId] ?? 0) + num(l.qty);
+        delivery = {
+          lines: lines.map((l) => {
+            const delivered = deliveredMap[l.id] ?? 0;
+            return { lineId: l.id, description: l.description, ordered: num(l.qty), delivered, remaining: Math.max(0, Math.round((num(l.qty) - delivered) * 1000) / 1000) };
+          }),
+          invoices: conv.map((c) => ({ id: c.id, docNo: c.docNo, docType: c.docType, date: String(c.date).slice(0, 10), grandTotal: c.grandTotal })),
+        };
+      }
+    }
+    return NextResponse.json({ document: d[0], lines, ...(delivery ? { delivery } : {}) });
   }
   const conds = [];
   if (scope) conds.push(scope);
@@ -63,7 +80,12 @@ export async function POST(req: Request) {
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const body = await req.json();
 
-  // Convert action: QUOT->SINV, SO->SINV, PO->PINV
+  // Convert action: QUOT->SINV, SO->SINV, PO->PINV — full or PARTIAL.
+  // Partial conversion ({lines:[{sourceLineId, qty}]}) lets one order feed
+  // many invoices (split shipments / staged deliveries): quantities are
+  // validated against the remaining balance of every order line, taxes and
+  // discounts scale proportionally, and the order stays open
+  // ("Partially Delivered"/"Partially Received") until nothing remains.
   if (body.action === "convert") {
     const srcId = Number(body.id);
     const target = String(body.target);
@@ -72,6 +94,61 @@ export async function POST(req: Request) {
     if (!src[0]) return NextResponse.json({ error: "Source not found in your selected company/branch" }, { status: 404 });
     const writeScope = await resolveWriteScope(user as ScopedUser, src[0].companyId, src[0].branchId);
     const srcLines = await db.select().from(documentLines).where(eq(documentLines.documentId, srcId));
+
+    // Already-delivered qty per order line (from earlier partial invoices)
+    const convDocs = await db.select({ id: documents.id, docNo: documents.docNo }).from(documents)
+      .where(and(eq(documents.convertedFromId, srcId), sql`${documents.status} != 'Cancelled'`));
+    const deliveredMap: Record<number, number> = {};
+    if (convDocs.length) {
+      const cl = await db.select().from(documentLines).where(inArray(documentLines.documentId, convDocs.map((d) => d.id)));
+      for (const l of cl) if (l.sourceLineId) deliveredMap[l.sourceLineId] = (deliveredMap[l.sourceLineId] ?? 0) + num(l.qty);
+    }
+    const remainingOf = (l: typeof srcLines[number]) => Math.max(0, Math.round((num(l.qty) - (deliveredMap[l.id] ?? 0)) * 1000) / 1000);
+
+    type Sel = { src: typeof srcLines[number]; qty: number; scale: number };
+    const selected: Sel[] = [];
+    if (Array.isArray(body.lines) && body.lines.length) {
+      const byId = new Map(srcLines.map((l) => [l.id, l]));
+      for (const raw of body.lines as Array<{ sourceLineId?: number; qty?: number }>) {
+        const sl = byId.get(Number(raw.sourceLineId));
+        if (!sl) return NextResponse.json({ error: `Order line ${raw.sourceLineId} does not belong to ${src[0].docNo}` }, { status: 400 });
+        const q = round2(num(raw.qty));
+        if (q <= 0) continue;
+        if (q > remainingOf(sl) + 0.001) return NextResponse.json({ error: `Qty for "${sl.description ?? sl.itemId}" exceeds remaining ${remainingOf(sl)} on ${src[0].docNo}` }, { status: 400 });
+        selected.push({ src: sl, qty: q, scale: num(sl.qty) > 0 ? q / num(sl.qty) : 0 });
+      }
+      if (!selected.length) return NextResponse.json({ error: "At least one line with qty > 0 is required" }, { status: 400 });
+    } else {
+      if (Object.keys(deliveredMap).length) {
+        return NextResponse.json({ error: `Partial delivery already exists for ${src[0].docNo} — please convert with remaining quantities` }, { status: 400 });
+      }
+      for (const l of srcLines) if (num(l.qty) > 0) selected.push({ src: l, qty: num(l.qty), scale: 1 });
+    }
+    const selQty = new Map(selected.map((x) => [x.src.id, x.qty]));
+    const completesAll = srcLines.every((l) => (deliveredMap[l.id] ?? 0) + (selQty.get(l.id) ?? 0) >= num(l.qty) - 0.001);
+
+    // Recompute this shipment's totals (line taxes/discounts scale linearly with qty)
+    let subtotal = 0, salesTaxT = 0, furtherTaxT = 0, aitT = 0;
+    const built = selected.map((x) => {
+      const l = x.src;
+      const b = {
+        discountAmt: round2(num(l.discountAmt) * x.scale),
+        amount: round2(num(l.amount) * x.scale),
+        salesTax: round2(num(l.salesTax) * x.scale),
+        furtherTax: round2(num(l.furtherTax) * x.scale),
+        aitAmount: round2(num(l.aitAmount) * x.scale),
+      };
+      subtotal += b.amount; salesTaxT += b.salesTax; furtherTaxT += b.furtherTax; aitT += b.aitAmount;
+      return b;
+    });
+    const srcSub = num(src[0].subtotal);
+    const ratio = srcSub > 0 ? subtotal / srcSub : 0;
+    const discountLumpsumNew = completesAll ? num(src[0].discountLumpsum) : round2(num(src[0].discountLumpsum) * ratio);
+    const transportNew = completesAll ? num(src[0].transportCharges) : 0;
+    const laborNew = completesAll ? num(src[0].laborCharges) : 0;
+    const grand = round2(subtotal - (subtotal * num(src[0].discountPct)) / 100 - discountLumpsumNew + round2(salesTaxT) + round2(furtherTaxT) + transportNew + laborNew);
+    const shipNo = convDocs.length + 1;
+
     const date = todayISO();
     let newDoc: typeof documents.$inferSelect;
     try {
@@ -81,44 +158,49 @@ export async function POST(req: Request) {
         docType: target, docNo, date,
         partyId: src[0].partyId, warehouseId: src[0].warehouseId, salesmanId: src[0].salesmanId,
         currencyId: src[0].currencyId, exchangeRate: src[0].exchangeRate,
-        subtotal: src[0].subtotal, discountPct: src[0].discountPct, discountLumpsum: src[0].discountLumpsum,
-        salesTax: src[0].salesTax, salesTaxRate: src[0].salesTaxRate,
-        furtherTax: src[0].furtherTax, furtherTaxRate: src[0].furtherTaxRate,
-        incomeTax: src[0].incomeTax, aitRate: src[0].aitRate, aitAmount: src[0].aitAmount,
+        subtotal: String(round2(subtotal)), discountPct: src[0].discountPct, discountLumpsum: String(discountLumpsumNew),
+        salesTax: String(round2(salesTaxT)), salesTaxRate: src[0].salesTaxRate,
+        furtherTax: String(round2(furtherTaxT)), furtherTaxRate: src[0].furtherTaxRate,
+        incomeTax: String(round2(num(src[0].incomeTax) * (completesAll ? 1 : ratio))), aitRate: src[0].aitRate, aitAmount: String(round2(aitT)),
         aitSection: src[0].aitSection, buyerFilerStatus: src[0].buyerFilerStatus,
-        transportCharges: src[0].transportCharges, laborCharges: src[0].laborCharges,
-        grandTotal: src[0].grandTotal, paidAmount: "0", paymentMode: "credit",
+        transportCharges: String(transportNew), laborCharges: String(laborNew),
+        grandTotal: String(grand), paidAmount: "0", paymentMode: "credit",
         status: target === "SO" || target === "PO" ? "Open" : "Posted",
         fbrStatus: "not_synced",
         convertedFromId: srcId, companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
-        notes: `Converted from ${src[0].docType} ${src[0].docNo}`,
+        notes: `Converted from ${src[0].docType} ${src[0].docNo}${completesAll ? "" : ` — partial shipment ${shipNo}`}`,
       }).returning();
       const createdDoc = dRows[0];
       const plines = [];
-      for (const l of srcLines) {
+      for (let i = 0; i < selected.length; i++) {
+        const x = selected[i]; const l = x.src; const b = built[i];
         await tx.insert(documentLines).values({
-          documentId: createdDoc.id, itemId: l.itemId, description: l.description, qty: l.qty,
-          unit: l.unit, rate: l.rate, discountPct: l.discountPct, discountAmt: l.discountAmt, amount: l.amount,
-          returnCondition: l.returnCondition ?? "normal",
+          documentId: createdDoc.id, itemId: l.itemId, description: l.description, qty: String(x.qty),
+          unit: l.unit, rate: l.rate, discountPct: l.discountPct, discountAmt: String(b.discountAmt), amount: String(b.amount),
+          salesTax: String(b.salesTax), furtherTax: String(b.furtherTax), aitAmount: String(b.aitAmount),
+          salesTaxRate: l.salesTaxRate, furtherTaxRate: l.furtherTaxRate, aitRate: l.aitRate, aitSection: l.aitSection,
+          itemType: l.itemType, taxExempt: l.taxExempt,
+          returnCondition: l.returnCondition ?? "normal", sourceLineId: l.id,
         });
-        plines.push({ itemId: l.itemId, qty: num(l.qty), rate: num(l.rate), returnCondition: l.returnCondition ?? "normal" });
+        plines.push({ itemId: l.itemId, qty: x.qty, rate: num(l.rate), returnCondition: l.returnCondition ?? "normal" });
       }
       const dir = STOCK_DIR[target] ?? "none";
       await postStock(createdDoc.id, target, date, createdDoc.warehouseId, plines, dir, `${target} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
       await postFinancialVoucher({
         docId: createdDoc.id, docType: target, docNo, date, partyId: createdDoc.partyId,
-        grandTotal: num(createdDoc.grandTotal), paidAmount: 0, paymentMode: "credit",
-        salesTax: num(createdDoc.salesTax), furtherTax: num(createdDoc.furtherTax), aitAmount: num(createdDoc.aitAmount),
+        grandTotal: grand, paidAmount: 0, paymentMode: "credit",
+        salesTax: round2(salesTaxT), furtherTax: round2(furtherTaxT), aitAmount: round2(aitT),
         createdBy: user.id, companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: createdDoc.currencyId,
       }, tx);
-      await tx.update(documents).set({ status: "Invoiced" }).where(eq(documents.id, srcId));
-      await audit(user.id, user.username, "create", "documents", String(createdDoc.id), { convertedFrom: srcId, target }, tx);
+      const newSrcStatus = completesAll ? "Invoiced" : target === "PINV" ? "Partially Received" : "Partially Delivered";
+      await tx.update(documents).set({ status: newSrcStatus }).where(eq(documents.id, srcId));
+      await audit(user.id, user.username, "create", "documents", String(createdDoc.id), { convertedFrom: srcId, target, partial: !completesAll, shipNo }, tx);
       return createdDoc;
       });
     } catch (e) {
       return documentSaveError(e);
     }
-    return NextResponse.json({ document: newDoc });
+    return NextResponse.json({ document: newDoc, partial: !completesAll });
   }
 
   if (body.action === "status") {

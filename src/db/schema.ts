@@ -460,9 +460,14 @@ export const documentLines = pgTable(
     aitSection: varchar("ait_section", { length: 20 }).notNull().default("goods"),
     aitRate: numeric("ait_rate", { precision: 8, scale: 3 }).notNull().default("0"),
     aitAmount: numeric("ait_amount", { precision: 14, scale: 2 }).notNull().default("0"),
+    // Partial-delivery tracking: when an order (SO/PO) is converted, each new
+    // invoice line points back to the order line it came from, so delivered
+    // vs remaining quantities stay exact across many partial invoices.
+    sourceLineId: integer("source_line_id").references((): AnyPgColumn => documentLines.id, { onDelete: "set null" }),
   },
   (t) => [
     index("document_lines_doc_idx").on(t.documentId),
+    index("document_lines_srcline_idx").on(t.sourceLineId),
     index("document_lines_item_idx").on(t.itemId),
     check("document_lines_qty_chk", sql`${t.qty} >= 0`),
     check("document_lines_rate_chk", sql`${t.rate} >= 0`),
@@ -589,6 +594,72 @@ export const paymentPromises = pgTable(
     index("promises_status_idx").on(t.status),
     check("promises_dir_chk", sql`${t.direction} in ('receivable','payable')`),
     check("promises_status_chk", sql`${t.status} in ('open','fulfilled','rescheduled','cancelled')`),
+  ],
+);
+
+/* ============ Salesman recovery: weekly area/day schedule ============ */
+export const recoverySchedules = pgTable(
+  "recovery_schedules",
+  {
+    id: serial("id").primaryKey(),
+    salesmanId: integer("salesman_id").references(() => salesmen.id, { onDelete: "cascade" }),
+    // JS weekday convention: 0 = Sunday ... 6 = Saturday
+    weekday: integer("weekday").notNull(),
+    area: varchar("area", { length: 160 }),
+    city: varchar("city", { length: 120 }),
+    note: text("note"),
+    companyId: integer("company_id").references(() => companies.id, { onDelete: "set null" }),
+    branchId: integer("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    createdBy: integer("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("recsched_salesman_idx").on(t.salesmanId),
+    index("recsched_weekday_idx").on(t.weekday),
+    check("recsched_weekday_chk", sql`${t.weekday} >= 0 and ${t.weekday} <= 6`),
+  ],
+);
+
+/* ============ Salesman recovery day sheets (one visit day = one sheet) ============ */
+export const recoverySheets = pgTable(
+  "recovery_sheets",
+  {
+    id: serial("id").primaryKey(),
+    salesmanId: integer("salesman_id").references(() => salesmen.id, { onDelete: "set null" }),
+    date: date("date").notNull(),
+    area: varchar("area", { length: 160 }),
+    city: varchar("city", { length: 120 }),
+    targetAmount: numeric("target_amount", { precision: 14, scale: 2 }).notNull().default("0"),
+    collectedAmount: numeric("collected_amount", { precision: 14, scale: 2 }).notNull().default("0"),
+    promiseCount: integer("promise_count").notNull().default(0),
+    entryCount: integer("entry_count").notNull().default(0),
+    companyId: integer("company_id").references(() => companies.id, { onDelete: "set null" }),
+    branchId: integer("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    createdBy: integer("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("recsheet_salesman_idx").on(t.salesmanId),
+    index("recsheet_date_idx").on(t.date),
+  ],
+);
+
+export const recoveryEntries = pgTable(
+  "recovery_entries",
+  {
+    id: serial("id").primaryKey(),
+    sheetId: integer("sheet_id").notNull().references(() => recoverySheets.id, { onDelete: "cascade" }),
+    partyId: integer("party_id").references(() => parties.id, { onDelete: "set null" }),
+    collectedAmount: numeric("collected_amount", { precision: 14, scale: 2 }).notNull().default("0"),
+    promiseDate: date("promise_date"),
+    promiseAmount: numeric("promise_amount", { precision: 14, scale: 2 }),
+    voucherId: integer("voucher_id").references(() => vouchers.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("recentry_sheet_idx").on(t.sheetId),
+    index("recentry_party_idx").on(t.partyId),
   ],
 );
 

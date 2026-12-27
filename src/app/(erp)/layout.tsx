@@ -52,6 +52,7 @@ const NAV: Array<{ section: string; links: NavLink[] }> = [
       { href: "/accounts/chart", icon: "🗂️", label: "Chart of Accounts" },
       { href: "/accounts/customer-receipts", icon: "🧾", label: "Customer Receipts" },
       { href: "/accounts/vendor-payments", icon: "💸", label: "Vendor Payments" },
+      { href: "/accounts/recovery", icon: "💼", label: "Salesman Recovery" },
       { href: "/accounts/vouchers", icon: "📒", label: "Vouchers" },
       { href: "/accounts/trial", icon: "⚖️", label: "Trial Balance" },
       { href: "/accounts/profit-loss", icon: "📈", label: "Profit & Loss" },
@@ -70,6 +71,7 @@ const NAV: Array<{ section: string; links: NavLink[] }> = [
       { href: "/reports/tax", icon: "🇵🇰", label: "Sales Tax & AIT" },
       { href: "/reports/cheques", icon: "🔖", label: "Cheque Register" },
       { href: "/reports/promises", icon: "🤝", label: "Payment Promises" },
+      { href: "/reports/recovery", icon: "🎯", label: "Recovery Report" },
     ],
   },
   {
