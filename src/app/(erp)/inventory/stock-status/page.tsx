@@ -145,7 +145,7 @@ export default function StockStatusPage() {
       </div>
 
       {/* Printable */}
-      <div className="hidden print:block">
+      <div className="print-area hidden print:block">
         <h1 className="text-center text-lg font-bold">Stock Status Report</h1>
         <p className="mb-3 text-center text-xs">Total Valuation: {money(s?.valuation ?? 0)} · Sale Value: {money(s?.saleValue ?? 0)} · Items: {s?.totalItems ?? 0} · Low: {s?.low ?? 0} · Out: {s?.out ?? 0} · Dead: {s?.dead ?? 0}</p>
         <table className="w-full border-collapse text-[12px]">

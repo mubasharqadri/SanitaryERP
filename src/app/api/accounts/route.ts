@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { db } from "@/db";
-import { accounts, voucherLines, vouchers } from "@/db/schema";
+import { accounts, voucherLines, vouchers, branches } from "@/db/schema";
 import { eq, sql, and, gte, lte } from "drizzle-orm";
 import { getSessionUser } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
@@ -21,10 +21,19 @@ export async function GET(req: Request) {
   const masterScope = scopedWhere(user as ScopedUser, accounts.companyId, accounts.branchId, { allowCompanyWide: true });
   const voucherScope = scopedWhere(user as ScopedUser, vouchers.companyId, vouchers.branchId, { branchOperational: true });
 
+  // Branch mode: "branch" (session branch, default) | "consolidated" (all branches of the company)
+  // | "comparative" (consolidated totals + per-branch split). Optional branchId pins one branch.
+  const mode = url.searchParams.get("mode") ?? "branch";
+  const su = user as ScopedUser;
+  const companyOnlyScope = su.companyId != null ? eq(vouchers.companyId, su.companyId) : voucherScope;
+  const pinBranch = url.searchParams.get("branchId") ? Number(url.searchParams.get("branchId")) : null;
+
   const rows = await db.select().from(accounts).where(masterScope).orderBy(accounts.code);
 
   const conds = [eq(vouchers.status, "Posted")];
-  if (voucherScope) conds.push(voucherScope);
+  if (mode === "consolidated" || mode === "comparative") { if (companyOnlyScope) conds.push(companyOnlyScope); }
+  else if (pinBranch) { if (companyOnlyScope) conds.push(companyOnlyScope); conds.push(eq(vouchers.branchId, pinBranch)); }
+  else if (voucherScope) conds.push(voucherScope);
   if (from) conds.push(gte(vouchers.date, from));
   if (to) conds.push(lte(vouchers.date, to));
 
@@ -50,7 +59,35 @@ export async function GET(req: Request) {
     return { ...a, periodDr: m.dr, periodCr: m.cr, totalDr: tdr, totalCr: tcr, balance: tdr - tcr };
   });
 
-  return NextResponse.json({ accounts: out });
+  if (mode === "comparative") {
+    const brConds = [eq(vouchers.status, "Posted")];
+    if (companyOnlyScope) brConds.push(companyOnlyScope);
+    if (from) brConds.push(gte(vouchers.date, from));
+    if (to) brConds.push(lte(vouchers.date, to));
+    const bsums = await db
+      .select({
+        accountId: voucherLines.accountId, branchId: vouchers.branchId,
+        dr: sql<string>`coalesce(sum(${voucherLines.debit}),0)`,
+        cr: sql<string>`coalesce(sum(${voucherLines.credit}),0)`,
+      })
+      .from(voucherLines)
+      .innerJoin(vouchers, eq(voucherLines.voucherId, vouchers.id))
+      .where(and(...brConds))
+      .groupBy(voucherLines.accountId, vouchers.branchId);
+    const byBranch: Record<number, Record<number, { dr: number; cr: number }>> = {};
+    for (const b of bsums) {
+      if (!b.accountId) continue;
+      const bid = b.branchId ?? 0;
+      byBranch[b.accountId] = byBranch[b.accountId] ?? {};
+      byBranch[b.accountId][bid] = { dr: num(b.dr), cr: num(b.cr) };
+    }
+    const branchRows = su.companyId != null
+      ? await db.select({ id: branches.id, name: branches.name, isHeadOffice: branches.isHeadOffice }).from(branches).where(eq(branches.companyId, su.companyId)).orderBy(sql`${branches.isHeadOffice} desc`, branches.name)
+      : [];
+    return NextResponse.json({ accounts: out, mode, branches: branchRows, byBranch });
+  }
+
+  return NextResponse.json({ accounts: out, mode });
 }
 
 export async function POST(req: Request) {

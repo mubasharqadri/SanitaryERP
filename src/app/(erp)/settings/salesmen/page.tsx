@@ -118,7 +118,7 @@ export default function SalesmenPage() {
         </Table>
       </div>
       {/* Printable salesman list */}
-      <div className="hidden print:block">
+      <div className="print-area hidden print:block">
         <h1 className="text-center text-xl font-bold">Salesmen List</h1>
         <p className="mb-4 text-center text-sm text-slate-600">{(data?.rows ?? []).length} salesmen</p>
         <table className="w-full border-collapse text-sm">

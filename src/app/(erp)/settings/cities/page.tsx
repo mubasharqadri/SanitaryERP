@@ -130,7 +130,7 @@ export default function CitiesPage() {
       </div>
 
       {/* Printable list */}
-      <div className="hidden print:block">
+      <div className="print-area hidden print:block">
         <h1 className="text-center text-xl font-bold">Cities List</h1>
         <p className="mb-4 text-center text-sm text-slate-600">{total} cities · {totalAreas} areas</p>
         <table className="w-full border-collapse text-sm">

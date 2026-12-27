@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
-import { api, useApi, PageHead, Table, money, Btn, inputCls, LetterheadPrintWrapper, Modal } from "@/components/erp";
+import { useRouter } from "next/navigation";
+import { api, useApi, PageHead, Table, money, Btn, inputCls, LetterheadPrintWrapper, Modal, SearchInput, SearchSelect, type SearchOption } from "@/components/erp";
 
 type Acc = { id: number; code: string; name: string; type: string; periodDr: number; periodCr: number; openingDebit: string; openingCredit: string; prevYearDebit: string; prevYearCredit: string };
 type Ledger = {
@@ -104,12 +105,35 @@ export function PeriodBar({ from, to, setFrom, setTo, showPrev, setShowPrev, onA
 }
 
 export default function TrialPage() {
+  const router = useRouter();
   const { from, to, setFrom, setTo } = usePeriod();
   const [showPrev, setShowPrev] = useState(true);
-  const { data, loading, reload } = useApi<{ accounts: Acc[] }>(`/api/accounts?from=${from}&to=${to}`);
+  const [mode, setMode] = useState<"branch" | "consolidated" | "comparative">("branch");
+  const [accQ, setAccQ] = useState("");
+  const [partySel, setPartySel] = useState("");
+  const { data, loading, reload } = useApi<{ accounts: Acc[]; mode?: string; branches?: Array<{ id: number; name: string }>; byBranch?: Record<number, Record<number, { dr: number; cr: number }>> }>(`/api/accounts?from=${from}&to=${to}&mode=${mode}`);
+  const { data: partyData } = useApi<{ parties: Array<{ id: number; name: string; nameUrdu?: string | null; type: string }> }>("/api/parties");
   const [ledgerAcc, setLedgerAcc] = useState<number | null>(null);
 
-  const rows = (data?.accounts ?? []).filter((a) => a.periodDr || a.periodCr || Number(a.openingDebit) || Number(a.openingCredit) || (showPrev && (Number(a.prevYearDebit) || Number(a.prevYearCredit))));
+  const branches = data?.branches ?? [];
+  const byBranch = data?.byBranch ?? {};
+  const comparative = mode === "comparative" && branches.length > 0;
+  const partyOptions: SearchOption[] = (partyData?.parties ?? []).map((p) => ({
+    value: `${p.type}:${p.id}`,
+    label: `${p.name}${p.nameUrdu ? ` — ${p.nameUrdu}` : ""} (${p.type === "vendor" ? "Vendor" : "Customer"})`,
+    keywords: `${p.name} ${p.nameUrdu ?? ""}`,
+  }));
+  function openPartyLedger() {
+    if (!partySel) return;
+    const [t, pid] = partySel.split(":");
+    router.push(`${t === "vendor" ? "/accounts/vendor-ledger" : "/accounts/customer-ledger"}?partyId=${pid}`);
+  }
+  const bBal = (accId: number, bid: number) => { const v = byBranch[accId]?.[bid]; return v ? v.dr - v.cr : 0; };
+  const bTotal = (bid: number) => rows.reduce((a, r) => a + bBal(r.id, bid), 0);
+  const modeLabel = mode === "consolidated" ? "Consolidated (All Branches)" : mode === "comparative" ? "Comparative (Branch-wise)" : "Branch";
+
+  const rows = (data?.accounts ?? []).filter((a) => a.periodDr || a.periodCr || Number(a.openingDebit) || Number(a.openingCredit) || (showPrev && (Number(a.prevYearDebit) || Number(a.prevYearCredit))))
+    .filter((a) => !accQ || `${a.code} ${a.name} ${a.type}`.toLowerCase().includes(accQ.trim().toLowerCase()));
   const tOp = rows.reduce((a, r) => a + (Number(r.openingDebit) - Number(r.openingCredit)), 0);
   const tDr = rows.reduce((a, r) => a + r.periodDr, 0);
   const tCr = rows.reduce((a, r) => a + r.periodCr, 0);
@@ -134,11 +158,33 @@ export default function TrialPage() {
 
       <PeriodBar from={from} to={to} setFrom={setFrom} setTo={setTo} showPrev={showPrev} setShowPrev={setShowPrev} onApply={reload} />
 
+      <div className="no-print mb-3 flex flex-wrap items-end gap-3 rounded-2xl border bg-white p-3 shadow-sm">
+        <div>
+          <span className="mb-1 block text-[11px] font-semibold text-slate-500">برانچ موڈ / Branch Mode</span>
+          <div className="flex gap-1">
+            {([["branch", "🏢 Branch"], ["consolidated", "🌐 Consolidated"], ["comparative", "📊 Comparative"]] as const).map(([k, label]) => (
+              <button key={k} type="button" onClick={() => setMode(k)} className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-bold ${mode === k ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-300 bg-white text-slate-600 hover:bg-slate-50"}`}>{label}</button>
+            ))}
+          </div>
+        </div>
+        <div className="min-w-[220px] flex-1">
+          <span className="mb-1 block text-[11px] font-semibold text-slate-500">اکاؤنٹ سرچ / Account Search</span>
+          <SearchInput value={accQ} onChange={setAccQ} placeholder="Code / نام / قسم لکھیں…" />
+        </div>
+        <div className="min-w-[260px] flex-1">
+          <span className="mb-1 block text-[11px] font-semibold text-slate-500">پارٹی اکاؤنٹ سرچ / Party Ledger</span>
+          <div className="flex gap-1.5">
+            <SearchSelect value={partySel} onChange={(v) => setPartySel(String(v))} options={partyOptions} placeholder="🔍 کسٹمر / وینڈر تلاش کریں…" searchPlaceholder="نام یا اردو نام…" />
+            <Btn small onClick={openPartyLedger} disabled={!partySel}>📒 Ledger</Btn>
+          </div>
+        </div>
+      </div>
+
       {loading ? <div className="text-slate-500">Loading…</div> : (
         <div className="print-area">
-          <LetterheadPrintWrapper title={`Trial Balance (${from} to ${to})`} layout="A4">
+          <LetterheadPrintWrapper title={`Trial Balance — ${modeLabel} (${from} to ${to})`} layout="A4">
             <div id="trial-inner">
-              <Table head={["Code", "Account", "Type", "Opening", "Period Dr", "Period Cr", "Balance", ...(showPrev ? ["Prev Dr", "Prev Cr"] : []), ""]}>
+              <Table head={["Code", "Account", "Type", "Opening", "Period Dr", "Period Cr", "Balance", ...(comparative ? branches.map((b) => b.name) : []), ...(showPrev ? ["Prev Dr", "Prev Cr"] : []), ""]}>
                 {rows.map((a) => {
                   const op = Number(a.openingDebit) - Number(a.openingCredit);
                   const bal = op + a.periodDr - a.periodCr;
@@ -151,6 +197,9 @@ export default function TrialPage() {
                       <td className="px-2 py-1.5 text-right">{a.periodDr ? money(a.periodDr) : "—"}</td>
                       <td className="px-2 py-1.5 text-right">{a.periodCr ? money(a.periodCr) : "—"}</td>
                       <td className="px-2 py-1.5 text-right font-bold">{money(bal)}</td>
+                      {comparative && branches.map((b) => (
+                        <td key={b.id} className="px-2 py-1.5 text-right text-slate-600">{bBal(a.id, b.id) ? money(bBal(a.id, b.id)) : "—"}</td>
+                      ))}
                       {showPrev && <>
                         <td className="px-2 py-1.5 text-right text-slate-600">{Number(a.prevYearDebit) ? money(a.prevYearDebit) : "—"}</td>
                         <td className="px-2 py-1.5 text-right text-slate-600">{Number(a.prevYearCredit) ? money(a.prevYearCredit) : "—"}</td>
@@ -165,6 +214,9 @@ export default function TrialPage() {
                   <td className="px-2 py-2 text-right">{money(tDr)}</td>
                   <td className="px-2 py-2 text-right">{money(tCr)}</td>
                   <td className="px-2 py-2 text-right">{money(tBal)}</td>
+                  {comparative && branches.map((b) => (
+                    <td key={b.id} className="px-2 py-2 text-right">{money(bTotal(b.id))}</td>
+                  ))}
                   {showPrev && <><td className="px-2 py-2 text-right">{money(pDr)}</td><td className="px-2 py-2 text-right">{money(pCr)}</td></>}
                   <td className="no-print" />
                 </tr>

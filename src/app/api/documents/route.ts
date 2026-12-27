@@ -32,6 +32,65 @@ function documentSaveError(e: unknown) {
 
 export const dynamic = "force-dynamic";
 
+/* Remaining returnable qty/amount per item against a linked invoice:
+   invoiced qty minus qty on existing non-cancelled returns of the same type. */
+async function getReturnRemaining(linkedInvoiceId: number, retType: string, excludeDocId?: number) {
+  const invLines = await db.select().from(documentLines).where(eq(documentLines.documentId, linkedInvoiceId));
+  const retConds = [eq(documents.linkedInvoiceId, linkedInvoiceId), eq(documents.docType, retType), sql`${documents.status} != 'Cancelled'`];
+  if (excludeDocId) retConds.push(sql`${documents.id} != ${excludeDocId}`);
+  const retDocs = await db.select({ id: documents.id }).from(documents).where(and(...retConds));
+  const returned = new Map<number, { qty: number; amount: number }>();
+  if (retDocs.length) {
+    const rls = await db.select().from(documentLines).where(inArray(documentLines.documentId, retDocs.map((r) => r.id)));
+    for (const l of rls) {
+      if (!l.itemId) continue;
+      const cur = returned.get(l.itemId) ?? { qty: 0, amount: 0 };
+      cur.qty = round2(cur.qty + num(l.qty));
+      cur.amount = round2(cur.amount + num(l.amount));
+      returned.set(l.itemId, cur);
+    }
+  }
+  const remaining = new Map<number, { qty: number; amount: number; rate: number; description: string | null }>();
+  for (const l of invLines) {
+    if (!l.itemId) continue;
+    const cur = remaining.get(l.itemId) ?? { qty: 0, amount: 0, rate: num(l.rate), description: l.description };
+    cur.qty = round2(cur.qty + num(l.qty));
+    cur.amount = round2(cur.amount + num(l.amount));
+    remaining.set(l.itemId, cur);
+  }
+  for (const [iid, ret] of returned) {
+    const cur = remaining.get(iid);
+    if (cur) { cur.qty = round2(cur.qty - ret.qty); cur.amount = round2(cur.amount - ret.amount); }
+  }
+  // Fully-returned items drop out entirely (UI must not offer them again)
+  for (const [iid, v] of remaining) if (v.qty <= 0.001) remaining.delete(iid);
+  return remaining;
+}
+
+async function validateReturnCaps(docType: string, linkedInvoiceId: number | null, partyId: number | null,
+  lines: Array<{ itemId?: number | null; qty: number; amount: number }>, excludeDocId?: number): Promise<string | null> {
+  if (!linkedInvoiceId || (docType !== "SRET" && docType !== "PRET")) return null;
+  const inv = (await db.select({ partyId: documents.partyId, docNo: documents.docNo }).from(documents).where(eq(documents.id, linkedInvoiceId)).limit(1))[0];
+  if (inv && partyId && inv.partyId && inv.partyId !== partyId)
+    return `Linked invoice ${inv.docNo} belongs to a different party — a ${docType} must reference an invoice of the selected ${docType === "SRET" ? "customer" : "vendor"}.`;
+  const remaining = await getReturnRemaining(linkedInvoiceId, docType, excludeDocId);
+  const sumByItem = new Map<number, { qty: number; amount: number }>();
+  for (const l of lines) {
+    if (!l.itemId) return "Linked return: har line پر invoice سے item منتخب کریں (Link to Invoice).";
+    const cur = sumByItem.get(l.itemId) ?? { qty: 0, amount: 0 };
+    cur.qty = round2(cur.qty + num(l.qty));
+    cur.amount = round2(cur.amount + num(l.amount));
+    sumByItem.set(l.itemId, cur);
+  }
+  for (const [iid, need] of sumByItem) {
+    const rem = remaining.get(iid);
+    if (!rem) return "ایک item جو اس invoice پر نہیں ہے یا مکمل return ہو چکا ہے — return نہیں بن سکتا۔";
+    if (need.qty > rem.qty + 0.001) return `Return qty زیادہ ہے: ${rem.description ?? ("Item #" + iid)} — بقایا returnable qty ${rem.qty} ہے، آپ نے ${need.qty} درج کی۔`;
+    if (need.amount > rem.amount + 0.01) return `Return amount زیادہ ہے: ${rem.description ?? ("Item #" + iid)} — بقایا returnable amount Rs ${rem.amount} ہے، آپ نے Rs ${need.amount} درج کیا۔`;
+  }
+  return null;
+}
+
 export async function GET(req: Request) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -41,6 +100,17 @@ export async function GET(req: Request) {
   const id = url.searchParams.get("id");
   const partyId = url.searchParams.get("partyId");
   const scope = scopedWhere(user as ScopedUser, documents.companyId, documents.branchId, { branchOperational: true });
+  if (url.searchParams.get("returnsFor")) {
+    const invId = Number(url.searchParams.get("returnsFor"));
+    const inv = (await db.select().from(documents).where(and(eq(documents.id, invId), scope)).limit(1))[0];
+    if (!inv) return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
+    const retType = inv.docType === "PINV" ? "PRET" : "SRET";
+    const remaining = await getReturnRemaining(invId, retType);
+    return NextResponse.json({
+      invoiceId: invId, docNo: inv.docNo, docType: inv.docType, retType,
+      remaining: [...remaining.entries()].map(([itemId, v]) => ({ itemId, ...v })),
+    });
+  }
   if (url.searchParams.get("itemHistory")) {
     const itemId = Number(url.searchParams.get("itemId"));
     const histPartyId = url.searchParams.get("partyId") ? Number(url.searchParams.get("partyId")) : null;
@@ -119,6 +189,7 @@ export async function POST(req: Request) {
     const viewScope = scopedWhere(user as ScopedUser, documents.companyId, documents.branchId, { branchOperational: true });
     const src = await db.select().from(documents).where(and(eq(documents.id, srcId), viewScope));
     if (!src[0]) return NextResponse.json({ error: "Source not found in your selected company/branch" }, { status: 404 });
+    if (src[0].status === "Cancelled") return NextResponse.json({ error: `Cancelled order ${src[0].docNo} cannot be converted` }, { status: 400 });
     const writeScope = await resolveWriteScope(user as ScopedUser, src[0].companyId, src[0].branchId);
     const srcLines = await db.select().from(documentLines).where(eq(documentLines.documentId, srcId));
 
@@ -330,6 +401,9 @@ export async function POST(req: Request) {
   const aitSection = (lines.some((l) => l.aitSection !== "none") ? (lines.find((l) => l.aitSection !== "none")!.aitSection) : "none") as AitSection;
   const aitRate = first.subtotal ? round2((aitAmount / first.subtotal) * 100) : 0;
 
+  const capErr = await validateReturnCaps(docType, linkedInvoiceId, partyId, lines);
+  if (capErr) return NextResponse.json({ error: capErr }, { status: 400 });
+
   let doc: typeof documents.$inferSelect;
   try {
     doc = await db.transaction(async (tx) => {
@@ -512,6 +586,9 @@ export async function PUT(req: Request) {
   const aitAmount = first.aitAmount;
   const aitSection = (lines.some((l) => l.aitSection !== "none") ? (lines.find((l) => l.aitSection !== "none")!.aitSection) : "none") as AitSection;
   const aitRate = first.subtotal ? round2((aitAmount / first.subtotal) * 100) : 0;
+
+  const capErr = await validateReturnCaps(docType, linkedInvoiceId, partyId, lines, id);
+  if (capErr) return NextResponse.json({ error: capErr }, { status: 400 });
 
   try {
     await db.transaction(async (tx) => {
