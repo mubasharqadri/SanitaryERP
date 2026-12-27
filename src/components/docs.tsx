@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
 
@@ -148,6 +148,25 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     setLines([blankLine()]);
     setShow(true);
   }
+
+  // Deep link from party ledgers: ?open=<docId> (view) or ?open=<docId>&edit=1
+  const deepLinkDone = useRef(false);
+  useEffect(() => {
+    if (deepLinkDone.current) return;
+    deepLinkDone.current = true;
+    const q = new URLSearchParams(window.location.search);
+    const openId = q.get("open");
+    if (!openId) return;
+    (async () => {
+      try {
+        const det = await api<{ document: Doc; lines: DocLine[] }>(`/api/documents?id=${openId}`);
+        if (det.document.docType !== docType) return;
+        if (q.get("edit") === "1") await triggerEdit(det.document);
+        else { setViewKind("doc"); setView(det); }
+      } catch { /* ledger link stale — list still usable */ }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function triggerEdit(d: Doc) {
     if (d.fbrStatus === "synced") {

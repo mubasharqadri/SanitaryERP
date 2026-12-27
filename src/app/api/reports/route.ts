@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { db } from "@/db";
-import { documents, documentLines, parties, items, stockLedger, vouchers, voucherLines, salesmen, accounts } from "@/db/schema";
+import { documents, documentLines, parties, items, stockLedger, vouchers, voucherLines, salesmen, accounts, warehouses } from "@/db/schema";
 import { eq, sql, and, gte, lte, inArray, desc } from "drizzle-orm";
 import { getSessionUser } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
@@ -26,6 +26,307 @@ export async function GET(req: Request) {
   const itemScope = scopedWhere(su, items.companyId, items.branchId, { allowCompanyWide: true });
   const stockScope = scopedWhere(su, stockLedger.companyId, stockLedger.branchId, { branchOperational: true });
   const accountScope = scopedWhere(su, accounts.companyId, accounts.branchId, { allowCompanyWide: true });
+
+  /* ---------- Party Ledger with drill-down (customer / vendor) ----------
+     Chronological statement with running balance. Each invoice row carries its
+     lines + FIFO settlement allocations; each receipt/payment row carries its
+     voucher lines + the invoices it settled (FIFO). Pending cheques are shown
+     but excluded from balances. FIFO is computed over full history up to `to`
+     so per-invoice settled/remaining figures are exact. */
+  if (type === "partyLedger") {
+    const partyId = Number(url.searchParams.get("partyId"));
+    if (!partyId) return NextResponse.json({ error: "partyId is required" }, { status: 400 });
+    const prow = (await db.select().from(parties).where(and(eq(parties.id, partyId), partyScope)).limit(1))[0];
+    if (!prow) return NextResponse.json({ error: "Party not found" }, { status: 404 });
+    const isCust = prow.type !== "vendor";
+    const invTypes = isCust ? ["SINV", "POS"] : ["PINV"];
+    const retTypes = isCust ? ["SRET"] : ["PRET"];
+    const allDocs = await db.select().from(documents)
+      .where(and(docScope, eq(documents.partyId, partyId), sql`${documents.docType} in (${sql.join([...invTypes, ...retTypes].map((t) => sql`${t}`), sql`,`)}) and ${documents.date} <= ${to} and ${documents.status} != 'Cancelled'`))
+      .orderBy(documents.date, documents.id);
+    const allVch = await db.select().from(vouchers)
+      .where(and(voucherScope, eq(vouchers.partyId, partyId), lte(vouchers.date, to), sql`${vouchers.status} != 'Cancelled'`))
+      .orderBy(vouchers.date, vouchers.id);
+
+    // --- FIFO allocation over full history ---
+    type Inv = { docId: number; docType: string; docNo: string; date: string; total: number; remaining: number; paidAmount: number; status: string; fbrStatus: string; allocations: Array<{ voucherId: number; voucherNo: string; voucherType: string; date: string; amount: number; chequeStatus: string | null; excluded: boolean }> };
+    const invoices: Inv[] = [];
+    const invById = new Map<number, Inv>();
+    const vchAlloc = new Map<number, Array<{ docId: number; docNo: string; docType: string; date: string; amount: number }>>();
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const consume = (amount: number, alloc: (inv: Inv, amt: number) => void) => {
+      let left = r2(amount);
+      for (const inv of invoices) {
+        if (left <= 0) break;
+        if (inv.remaining <= 0) break;
+        const take = r2(Math.min(left, inv.remaining));
+        if (take <= 0) continue;
+        inv.remaining = r2(inv.remaining - take);
+        left = r2(left - take);
+        alloc(inv, take);
+      }
+      return left; // unallocated advance (negative balance) stays unassigned
+    };
+    type Ev = { date: string; seq: number; kind: "invoice" | "return" | "voucher"; doc?: (typeof allDocs)[number]; vch?: (typeof allVch)[number] };
+    const events: Ev[] = [];
+    for (const d of allDocs) events.push({ date: String(d.date).slice(0, 10), seq: d.id, kind: invTypes.includes(d.docType) ? "invoice" : "return", doc: d });
+    for (const v of allVch) { if (voucherFlow(v)) events.push({ date: String(v.date).slice(0, 10), seq: 1000000 + v.id, kind: "voucher", vch: v }); }
+    events.sort((a, b2) => a.date.localeCompare(b2.date) || a.seq - b2.seq);
+    for (const ev of events) {
+      if (ev.kind === "invoice" && ev.doc) {
+        const inv: Inv = {
+          docId: ev.doc.id, docType: ev.doc.docType, docNo: ev.doc.docNo, date: String(ev.doc.date).slice(0, 10),
+          total: num(ev.doc.grandTotal), remaining: num(ev.doc.grandTotal), paidAmount: num(ev.doc.paidAmount),
+          status: ev.doc.status, fbrStatus: ev.doc.fbrStatus, allocations: [],
+        };
+        invoices.push(inv); invById.set(inv.docId, inv);
+      } else if (ev.kind === "return" && ev.doc) {
+        const amt = num(ev.doc.grandTotal);
+        const linked = ev.doc.linkedInvoiceId ? invById.get(ev.doc.linkedInvoiceId) : undefined;
+        if (linked && linked.remaining > 0) {
+          const take = r2(Math.min(amt, linked.remaining));
+          linked.remaining = r2(linked.remaining - take);
+          const rest = r2(amt - take);
+          if (rest > 0) consume(rest, () => {});
+        } else consume(amt, () => {});
+      } else if (ev.kind === "voucher" && ev.vch) {
+        const v = ev.vch;
+        if (!countsTowardSettlement(v)) continue; // pending/bounced cheques never allocate
+        const eff = settlementEffect({ ...v, chequeStatus: null, status: "Posted" }, prow.type);
+        const amt = settlementAmount(v);
+        // eff +1 = normal receipt/payment settling dues (FIFO-consume); -1 = refund back, never allocates
+        if (eff !== 1 || amt <= 0) continue;
+        const list: Array<{ docId: number; docNo: string; docType: string; date: string; amount: number }> = [];
+        vchAlloc.set(v.id, list);
+        consume(amt, (inv, take) => {
+          inv.allocations.push({ voucherId: v.id, voucherNo: v.voucherNo, voucherType: v.voucherType, date: String(v.date).slice(0, 10), amount: take, chequeStatus: v.chequeStatus ?? null, excluded: false });
+          list.push({ docId: inv.docId, docNo: inv.docNo, docType: inv.docType, date: inv.date, amount: take });
+        });
+      }
+    }
+
+    // --- Lines for invoices in range + voucher lines for vouchers in range ---
+    const inDocs = allDocs.filter((d) => String(d.date).slice(0, 10) >= from);
+    const inVch = allVch.filter((v) => String(v.date).slice(0, 10) >= from && voucherFlow(v));
+    const docLinesMap = new Map<number, Array<{ description: string | null; qty: string; unit: string | null; rate: string; discountPct: string; amount: string }>>();
+    if (inDocs.length) {
+      const dl = await db.select().from(documentLines).where(inArray(documentLines.documentId, inDocs.map((d) => d.id)));
+      for (const l of dl) {
+        const arr = docLinesMap.get(l.documentId) ?? [];
+        arr.push({ description: l.description, qty: String(l.qty), unit: l.unit, rate: String(l.rate), discountPct: String(l.discountPct ?? 0), amount: String(l.amount) });
+        docLinesMap.set(l.documentId, arr);
+      }
+    }
+    const vlMap = new Map<number, Array<{ accountCode: string; accountTitle: string; debit: number; credit: number; narration: string | null }>>();
+    if (inVch.length) {
+      const accts = await db.select({ id: accounts.id, code: accounts.code, title: accounts.name }).from(accounts).where(accountScope);
+      const amap = new Map(accts.map((a) => [a.id, a]));
+      const vl = await db.select().from(voucherLines).where(inArray(voucherLines.voucherId, inVch.map((v) => v.id)));
+      for (const l of vl) {
+        const a = l.accountId ? amap.get(l.accountId) : undefined;
+        const arr = vlMap.get(l.voucherId) ?? [];
+        arr.push({ accountCode: a?.code ?? "—", accountTitle: a?.title ?? "—", debit: num(l.debit), credit: num(l.credit), narration: l.narration });
+        vlMap.set(l.voucherId, arr);
+      }
+    }
+
+    // --- Opening balance (effects before `from`) ---
+    const opening0 = num(prow.openingBalance);
+    let opening = opening0;
+    for (const ev of events) {
+      if (ev.date >= from) break;
+      if (ev.kind === "invoice" && ev.doc) opening = r2(opening + num(ev.doc.grandTotal));
+      else if (ev.kind === "return" && ev.doc) opening = r2(opening - num(ev.doc.grandTotal));
+      else if (ev.kind === "voucher" && ev.vch) {
+        if (!countsTowardSettlement(ev.vch)) continue;
+        const eff = settlementEffect({ ...ev.vch, chequeStatus: null, status: "Posted" }, prow.type);
+        opening = r2(opening - eff * settlementAmount(ev.vch));
+      }
+    }
+
+    // --- Build entries in range with running balance ---
+    type Entry = Record<string, unknown>;
+    const entries: Entry[] = [];
+    let totDr = 0, totCr = 0;
+    for (const ev of events) {
+      if (ev.date < from) continue;
+      if (ev.kind === "invoice" && ev.doc) {
+        const amt = num(ev.doc.grandTotal);
+        const debit = isCust ? amt : 0, credit = isCust ? 0 : amt;
+        totDr = r2(totDr + debit); totCr = r2(totCr + credit);
+        const inv = invById.get(ev.doc.id);
+        entries.push({
+          date: ev.date, ref: ev.doc.docNo, kind: "invoice", docType: ev.doc.docType, docId: ev.doc.id,
+          label: isCust ? (ev.doc.docType === "POS" ? "Cash Sale (POS)" : "Sales Invoice") : "Purchase Invoice",
+          debit, credit, excluded: false, chequeStatus: null, status: ev.doc.status, fbrStatus: ev.doc.fbrStatus,
+          paymentMode: ev.doc.paymentMode, paidAmount: num(ev.doc.paidAmount),
+          lines: docLinesMap.get(ev.doc.id) ?? [],
+          settledAmount: inv ? r2(inv.total - inv.remaining) : 0, remaining: inv ? inv.remaining : amt,
+          allocations: inv ? inv.allocations : [],
+        });
+      } else if (ev.kind === "return" && ev.doc) {
+        const amt = num(ev.doc.grandTotal);
+        const debit = isCust ? 0 : amt, credit = isCust ? amt : 0;
+        totDr = r2(totDr + debit); totCr = r2(totCr + credit);
+        entries.push({
+          date: ev.date, ref: ev.doc.docNo, kind: "return", docType: ev.doc.docType, docId: ev.doc.id,
+          label: isCust ? "Sales Return" : "Purchase Return",
+          debit, credit, excluded: false, chequeStatus: null, status: ev.doc.status, fbrStatus: ev.doc.fbrStatus,
+          paymentMode: ev.doc.paymentMode, paidAmount: num(ev.doc.paidAmount),
+          linkedInvoiceId: ev.doc.linkedInvoiceId,
+          lines: docLinesMap.get(ev.doc.id) ?? [], settledAmount: 0, remaining: 0, allocations: [],
+        });
+      } else if (ev.kind === "voucher" && ev.vch) {
+        const v = ev.vch;
+        const amt = settlementAmount(v);
+        const excluded = !countsTowardSettlement(v);
+        const eff = settlementEffect({ ...v, chequeStatus: null, status: "Posted" }, prow.type);
+        const signed = -eff * amt; // + raises tracked balance
+        const debit = isCust ? (signed > 0 ? signed : 0) : (signed < 0 ? -signed : 0);
+        const credit = isCust ? (signed < 0 ? -signed : 0) : (signed > 0 ? signed : 0);
+        totDr = r2(totDr + (amt > 0 ? debit : 0)); totCr = r2(totCr + (amt > 0 ? credit : 0));
+        const flow = voucherFlow(v);
+        const label = v.kind === "refund" ? (flow === "in" ? "Refund Received" : "Refund Paid") : flow === "in" ? "Receipt" : "Payment";
+        entries.push({
+          date: ev.date, ref: v.voucherNo, kind: "voucher", docType: v.voucherType, voucherId: v.id, voucherType: v.voucherType,
+          label: `${label}${v.chequeNo ? ` · Chq ${v.chequeNo}` : ""}`,
+          debit: amt > 0 ? debit : 0, credit: amt > 0 ? credit : 0, excluded, chequeStatus: v.chequeStatus ?? null,
+          chequeNo: v.chequeNo, chequeDate: v.chequeDate ? String(v.chequeDate).slice(0, 10) : null,
+          paymentMode: v.paymentMode, narration: v.narration, voucherKind: v.kind,
+          lines: vlMap.get(v.id) ?? [], allocations: vchAlloc.get(v.id) ?? [],
+        });
+      }
+    }
+    // Running balance: customer receivable moves +Dr/-Cr; vendor payable moves -Dr/+Cr (stored as negative receivable)
+    let run = opening;
+    for (const e of entries) {
+      if (!e.excluded) run = r2(run + (isCust ? 1 : -1) * (Number(e.debit) - Number(e.credit)));
+      e.balance = run;
+    }
+    return NextResponse.json({
+      party: { id: prow.id, name: prow.name, nameUrdu: prow.nameUrdu ?? null, type: prow.type, phone: prow.phone, mobile: prow.mobile, city: prow.city, area: prow.area, ntn: prow.ntn, strn: prow.strn, creditLimit: num(prow.creditLimit), active: prow.active },
+      isCustomer: isCust, from, to, openingBalance: opening, closingBalance: run,
+      totalDebit: totDr, totalCredit: totCr, entries,
+    });
+  }
+
+  /* ---------- Item Ledger: chronological stock movements with running balance ---------- */
+  if (type === "itemLedger") {
+    const itemId = Number(url.searchParams.get("itemId"));
+    if (!itemId) return NextResponse.json({ error: "itemId is required" }, { status: 400 });
+    const whFilter = url.searchParams.get("warehouseId") ? Number(url.searchParams.get("warehouseId")) : null;
+    const it = (await db.select().from(items).where(and(eq(items.id, itemId), itemScope)).limit(1))[0];
+    if (!it) return NextResponse.json({ error: "Item not found" }, { status: 404 });
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const isLoss = (m: typeof stockLedger.$inferSelect) => m.docType === "SRET" && (m.returnCondition === "damaged" || m.returnCondition === "broken");
+    const effQty = (m: typeof stockLedger.$inferSelect) => (isLoss(m) ? 0 : num(m.qtyIn) - num(m.qtyOut));
+    const effVal = (m: typeof stockLedger.$inferSelect) => (isLoss(m) ? 0 : r2(num(m.qtyIn) * num(m.rate) - num(m.qtyOut) * num(m.rate)));
+    const allMoves = await db.select().from(stockLedger)
+      .where(and(stockScope, eq(stockLedger.itemId, itemId), lte(stockLedger.date, to)))
+      .orderBy(stockLedger.date, stockLedger.id);
+    const moves = whFilter ? allMoves.filter((m) => m.warehouseId === whFilter) : allMoves;
+    // Opening (saleable) balance before `from`. With a warehouse filter, opening physical stock follows the item's default warehouse.
+    let openingQty = !whFilter || it.warehouseId === whFilter ? num(it.openingStock) : 0;
+    let openingValue = r2(openingQty * num(it.costPrice));
+    for (const m of moves) {
+      if (String(m.date).slice(0, 10) >= from) break;
+      openingQty = r2(openingQty + effQty(m));
+      openingValue = r2(openingValue + effVal(m));
+    }
+    const whRows = await db.select({ id: warehouses.id, name: warehouses.name }).from(warehouses);
+    const whMap = new Map(whRows.map((w) => [w.id, w.name]));
+    const docIds = [...new Set(moves.map((m) => m.documentId).filter((x): x is number => !!x))];
+    const docRows = docIds.length ? await db.select({ id: documents.id, docNo: documents.docNo, partyId: documents.partyId }).from(documents).where(inArray(documents.id, docIds)) : [];
+    const docMap = new Map(docRows.map((d) => [d.id, d]));
+    const partyIds = [...new Set(docRows.map((d) => d.partyId).filter((x): x is number => !!x))];
+    const partyRows = partyIds.length ? await db.select({ id: parties.id, name: parties.name }).from(parties).where(inArray(parties.id, partyIds)) : [];
+    const partyMap = new Map(partyRows.map((x) => [x.id, x.name]));
+    let balQty = openingQty, balVal = openingValue, totIn = 0, totOut = 0;
+    const rows = [];
+    for (const m of moves) {
+      const dstr = String(m.date).slice(0, 10);
+      if (dstr < from) continue;
+      const loss = isLoss(m);
+      balQty = r2(balQty + effQty(m));
+      balVal = r2(balVal + effVal(m));
+      if (!loss) { totIn = r2(totIn + num(m.qtyIn)); totOut = r2(totOut + num(m.qtyOut)); }
+      const doc = m.documentId ? docMap.get(m.documentId) : undefined;
+      rows.push({
+        id: m.id, date: dstr, docType: m.docType, docNo: doc?.docNo ?? "—", documentId: m.documentId,
+        partyName: doc?.partyId ? partyMap.get(doc.partyId) ?? "—" : "—",
+        warehouse: m.warehouseId ? whMap.get(m.warehouseId) ?? "—" : "—",
+        narration: m.narration, returnCondition: m.returnCondition, isLossReturn: loss,
+        qtyIn: num(m.qtyIn), qtyOut: num(m.qtyOut), rate: num(m.rate),
+        valueIn: r2(num(m.qtyIn) * num(m.rate)), valueOut: r2(num(m.qtyOut) * num(m.rate)),
+        balanceQty: balQty, balanceValue: balVal,
+      });
+    }
+    return NextResponse.json({
+      item: { id: it.id, code: it.code, name: it.name, nameUrdu: it.nameUrdu ?? null, unit: it.unit, category: it.category, brand: it.brand, costPrice: num(it.costPrice), salePrice: num(it.salePrice), reorderLevel: num(it.reorderLevel) },
+      from, to, warehouseId: whFilter,
+      openingQty, openingValue, totalIn: totIn, totalOut: totOut, closingQty: balQty, closingValue: balVal,
+      rows,
+    });
+  }
+
+  /* ---------- Stock Status: current position, valuation, alerts ---------- */
+  if (type === "stockStatus") {
+    const whFilter = url.searchParams.get("warehouseId") ? Number(url.searchParams.get("warehouseId")) : null;
+    const category = url.searchParams.get("category") ?? "";
+    const statusFilter = url.searchParams.get("status") ?? "all";
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const isLoss = (m: typeof stockLedger.$inferSelect) => m.docType === "SRET" && (m.returnCondition === "damaged" || m.returnCondition === "broken");
+    const allItems = await db.select().from(items).where(itemScope).orderBy(items.name);
+    const sm = await stockMap(su);
+    const moves = await db.select().from(stockLedger).where(stockScope);
+    const whRows = await db.select({ id: warehouses.id, name: warehouses.name }).from(warehouses);
+    const whMap = new Map(whRows.map((w) => [w.id, w.name]));
+    type Agg = { byWh: Record<number, number>; lastPurchase: string | null; lastSale: string | null; lastMovement: string | null };
+    const agg = new Map<number, Agg>();
+    for (const m of moves) {
+      if (!m.itemId) continue;
+      const a = agg.get(m.itemId) ?? { byWh: {}, lastPurchase: null, lastSale: null, lastMovement: null };
+      agg.set(m.itemId, a);
+      const d = String(m.date).slice(0, 10);
+      if (!a.lastMovement || d > a.lastMovement) a.lastMovement = d;
+      if (num(m.qtyIn) > 0 && m.docType === "PINV" && (!a.lastPurchase || d > a.lastPurchase)) a.lastPurchase = d;
+      if (num(m.qtyOut) > 0 && (m.docType === "SINV" || m.docType === "POS") && (!a.lastSale || d > a.lastSale)) a.lastSale = d;
+      const eff = isLoss(m) ? 0 : num(m.qtyIn) - num(m.qtyOut);
+      const wh = m.warehouseId ?? 0;
+      a.byWh[wh] = r2((a.byWh[wh] ?? 0) + eff);
+    }
+    const today = new Date(todayISO() + "T00:00:00Z").getTime();
+    const rows = allItems
+      .filter((i) => !category || i.category === category)
+      .map((i) => {
+        const a = agg.get(i.id) ?? { byWh: {}, lastPurchase: null, lastSale: null, lastMovement: null };
+        const byWh = { ...a.byWh };
+        if (num(i.openingStock) !== 0) { const wh = i.warehouseId ?? 0; byWh[wh] = r2((byWh[wh] ?? 0) + num(i.openingStock)); }
+        const stock = whFilter ? r2(byWh[whFilter] ?? 0) : r2(sm[i.id]?.stock ?? num(i.openingStock));
+        const days = a.lastMovement ? Math.floor((today - new Date(a.lastMovement + "T00:00:00Z").getTime()) / 86400000) : null;
+        const status = stock <= 0 ? "Out" : stock <= num(i.reorderLevel) ? "Low" : days !== null && days > 180 ? "Dead" : "OK";
+        return {
+          id: i.id, code: i.code, name: i.name, nameUrdu: i.nameUrdu ?? null, category: i.category, brand: i.brand, unit: i.unit,
+          stock, reorderLevel: num(i.reorderLevel), costPrice: num(i.costPrice), salePrice: num(i.salePrice),
+          valuation: r2(stock * num(i.costPrice)), saleValue: r2(stock * num(i.salePrice)),
+          sold30: sm[i.id]?.sold30 ?? 0, soldTotal: sm[i.id]?.soldTotal ?? 0,
+          warehouses: Object.entries(byWh).filter(([, q]) => q !== 0).map(([id, q]) => ({ warehouse: id === "0" ? "Unspecified" : whMap.get(Number(id)) ?? "—", qty: q })),
+          lastPurchase: a.lastPurchase, lastSale: a.lastSale, lastMovement: a.lastMovement, daysSinceMovement: days, status,
+        };
+      })
+      .filter((r) => statusFilter === "all" || r.status === statusFilter);
+    const summary = {
+      totalItems: rows.length,
+      inStock: rows.filter((r) => r.status === "OK").length,
+      low: rows.filter((r) => r.status === "Low").length,
+      out: rows.filter((r) => r.status === "Out").length,
+      dead: rows.filter((r) => r.status === "Dead").length,
+      valuation: r2(rows.reduce((a, r) => a + r.valuation, 0)),
+      saleValue: r2(rows.reduce((a, r) => a + r.saleValue, 0)),
+      totalQty: r2(rows.reduce((a, r) => a + r.stock, 0)),
+    };
+    return NextResponse.json({ rows, summary, warehouses: whRows });
+  }
 
   if (type === "sales" || type === "purchases") {
     const types = type === "sales" ? ["SINV", "POS", "SRET"] : ["PINV", "PRET"];

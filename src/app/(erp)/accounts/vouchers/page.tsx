@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, Field, inputCls, SearchInput, Table, Badge, Modal, money, useToast, LetterheadPrintWrapper, MultiFileUploader, SearchSelect, AnalyticalField, useLetterhead, type SearchOption } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
 
@@ -69,6 +69,24 @@ export default function VouchersPage() {
     if (!t) return setMsg(dir < 0 ? "!یہ پہلا voucher ہے" : "!یہ آخری voucher ہے");
     try { setView(await api(`/api/vouchers?id=${t.id}`)); } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Navigation failed")); }
   }
+
+  // Deep link from party ledgers: ?voucher=<id> (view) or ?voucher=<id>&edit=1
+  const deepLinkDone = useRef(false);
+  useEffect(() => {
+    if (deepLinkDone.current) return;
+    deepLinkDone.current = true;
+    const q = new URLSearchParams(window.location.search);
+    const vid = q.get("voucher");
+    if (!vid) return;
+    (async () => {
+      try {
+        const det = await api<{ voucher: V; lines: Array<{ accountId: number | null; debit: string; credit: string; narration: string | null; partyId: number | null; analyticalDistribution: string | null; chequeNo: string | null; chequeDate: string | null }> }>(`/api/vouchers?id=${vid}`);
+        if (q.get("edit") === "1") await triggerEdit(det.voucher);
+        else setView(det);
+      } catch { /* stale link — list still usable */ }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function triggerEdit(v: V) {
     setEditingAuto(!!v.documentId);
