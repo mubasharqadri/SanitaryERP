@@ -58,7 +58,7 @@ export default function SalesReportPage() {
 
       {loading ? <div className="text-slate-500">Loading…</div> : (
         <div className="print-area" id="sales-report-container">
-          <LetterheadPrintWrapper title={`Sales &amp; POS Invoices Register (${from} to ${to})`} layout="A4">
+          <LetterheadPrintWrapper title={`Sales & POS Invoices Register (${from} to ${to})`} layout="A4">
             <div id="sales-report-table">
               <Table head={["Doc No", "Type", "Date", "Customer Name", "Sales Value (Cost)", "Paid Amount", "Mode", "Status", "Actions"]}>
                 {rows.map((r) => (

@@ -111,7 +111,7 @@ export default function AreasPage() {
       </div>
 
       {/* Printable list */}
-      <div className="hidden print:block">
+      <div className="print-area hidden print:block">
         <h1 className="text-center text-xl font-bold">Areas — {selectedCity?.name ?? ""}</h1>
         <p className="mb-4 text-center text-sm text-slate-600">{selectedCity?.province ?? ""} · {filtered.length} areas</p>
         <table className="w-full border-collapse text-sm">

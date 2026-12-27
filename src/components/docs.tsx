@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
 
@@ -162,6 +162,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
         const det = await api<{ document: Doc; lines: DocLine[] }>(`/api/documents?id=${openId}`);
         if (det.document.docType !== docType) return;
         if (q.get("edit") === "1") await triggerEdit(det.document);
+        else if (q.get("convert") === "1" && CONVERT[det.document.docType]) void openConvert(det.document);
         else { setViewKind("doc"); setView(det); }
       } catch { /* ledger link stale — list still usable */ }
     })();
@@ -301,15 +302,20 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const [convBusy, setConvBusy] = useState(false);
   async function openConvert(d: Doc) {
     if (!CONVERT[d.docType]) return;
+    if (d.status === "Cancelled") return setMsg("!منسوخ شدہ آرڈر سے invoice نہیں بن سکتی");
     try {
       const det = await api<{ document: Doc; lines: DocLine[]; delivery?: { lines: Array<{ lineId: number; delivered: number }> } }>(`/api/documents?id=${d.id}`);
       const delMap: Record<number, number> = {};
       for (const l of det.delivery?.lines ?? []) delMap[l.lineId] = l.delivered;
-      setConvRows(det.lines.map((l) => {
+      const rows = det.lines.map((l) => {
         const ordered = Number(l.qty); const delivered = delMap[l.id ?? -1] ?? 0;
         const remaining = Math.max(0, Math.round((ordered - delivered) * 1000) / 1000);
         return { lineId: l.id ?? 0, description: l.description ?? "", ordered, delivered, remaining, qty: remaining, rate: Number(l.rate) };
-      }));
+      });
+      if (!rows.some((r) => r.remaining > 0)) {
+        return setMsg(`!${d.docNo} پہلے ہی مکمل ${CONVERT[d.docType].target} ہو چکا ہے — کوئی qty باقی نہیں (fully invoiced).`);
+      }
+      setConvRows(rows);
       setConvDoc(d);
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Load failed")); }
   }
@@ -387,14 +393,29 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
 
   // ---- Price history panel (per line): last sales/purchases of the selected item ----
   type HistRow = { date: string; docNo: string; docType: string; qty: number; rate: number; discountPct: number; discountAmt: number; unit: string | null; partyName: string };
-  const [hist, setHist] = useState<{ lineIdx: number; itemId: number; data: { purchases: HistRow[]; partyPurchases: HistRow[]; partySales: HistRow[] } | null; missingCustomer: boolean } | null>(null);
-  async function loadHistory(lineIdx: number, itemId: number) {
-    setHist({ lineIdx, itemId, data: null, missingCustomer: !h.partyId });
+  const [hist, setHist] = useState<{ lineIdx: number; itemId: number; mode: "party" | "purchases"; data: { purchases: HistRow[]; partyPurchases: HistRow[]; partySales: HistRow[] } | null; missingCustomer: boolean } | null>(null);
+  const HIST_DOCS = ["SINV", "QUOT", "SO", "PINV", "PO"];
+  async function loadHistory(lineIdx: number, itemId: number, mode: "party" | "purchases") {
+    setHist({ lineIdx, itemId, mode, data: null, missingCustomer: !h.partyId });
     try {
       const d = await api<{ purchases: HistRow[]; partyPurchases: HistRow[]; partySales: HistRow[] }>(`/api/documents?itemHistory=1&itemId=${itemId}${h.partyId ? `&partyId=${h.partyId}` : ""}`);
-      setHist({ lineIdx, itemId, data: d, missingCustomer: !h.partyId });
-    } catch { setHist({ lineIdx, itemId, data: null, missingCustomer: !h.partyId }); }
+      setHist({ lineIdx, itemId, mode, data: d, missingCustomer: !h.partyId });
+    } catch { setHist({ lineIdx, itemId, mode, data: null, missingCustomer: !h.partyId }); }
   }
+  function toggleHistory(lineIdx: number, itemId: number, mode: "party" | "purchases") {
+    if (hist && hist.lineIdx === lineIdx && hist.itemId === itemId && hist.mode === mode) { setHist(null); return; }
+    if (hist && hist.lineIdx === lineIdx && hist.itemId === itemId && hist.data) { setHist({ ...hist, mode }); return; }
+    void loadHistory(lineIdx, itemId, mode);
+  }
+
+  // ---- Returns: remaining returnable qty/amount per item of the linked invoice ----
+  const { data: retData } = useApi<{ remaining: Array<{ itemId: number; qty: number; amount: number; rate: number; description: string | null }> }>(isRet && h.linkedInvoiceId ? `/api/documents?returnsFor=${h.linkedInvoiceId}` : null);
+  const retRem = useMemo(() => {
+    if (!retData) return null;
+    const m: Record<number, { qty: number; amount: number; rate: number; description: string | null }> = {};
+    for (const r of retData.remaining) m[r.itemId] = r;
+    return m;
+  }, [retData]);
 
   // Searchable option lists (catalog can exceed 3000 items — native select is unusable)
   const itemOptions: SearchOption[] = (itemData?.items ?? []).map((i) => ({
@@ -402,6 +423,8 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     label: `${i.code} — ${i.name} (Stk: ${i.stock})`,
     keywords: `${i.code} ${i.name} ${i.nameUrdu ?? ""}`,
   }));
+  // Linked returns only offer items that still have returnable quantity
+  const effectiveItemOptions: SearchOption[] = isRet && retRem ? itemOptions.filter((o) => (retRem[Number(o.value)]?.qty ?? 0) > 0) : itemOptions;
   const partyOptions: SearchOption[] = (partyData?.parties ?? []).map((p) => ({
     value: p.id,
     label: `${p.name} [${FILER_BADGE[p.filerStatus] ?? p.filerStatus}${p.salesTaxRegistered ? ", ST-Reg" : ""}]`,
@@ -441,8 +464,8 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                   {showFbr && d.fbrStatus !== "synced" && (
                     <button disabled={syncing === d.id} className="text-xs font-semibold text-emerald-600 hover:underline disabled:opacity-50" onClick={() => syncFbr(d.id)}>{syncing === d.id ? "…" : "FBR"}</button>
                   )}
-                  {showConvert && CONVERT[d.docType] && d.status !== "Invoiced" && d.status !== "Cancelled" && (
-                    <button className="text-xs font-semibold text-emerald-600 hover:underline" onClick={() => convert(d)}>{CONVERT[d.docType].label}</button>
+                  {showConvert && CONVERT[d.docType] && d.status !== "Cancelled" && (
+                    <button className="rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-emerald-700" onClick={() => convert(d)}>{CONVERT[d.docType].label}</button>
                   )}
                   <button className="text-xs font-semibold text-rose-600 hover:underline" onClick={async () => { if (confirm(`Delete ${d.docNo}? Stock & ledger postings will be reversed.`)) { try { await api(`/api/documents?id=${d.id}`, { method: "DELETE" }); reload(); } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Delete failed")); } } }}>Delete</button>
                 </td>
@@ -488,7 +511,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                   <SearchSelect
                     variant="underline"
                     value={h.linkedInvoiceId}
-                    onChange={(v) => set("linkedInvoiceId", v)}
+                    onChange={(v) => { if (String(v) !== String(h.linkedInvoiceId)) setLines([blankLine()]); set("linkedInvoiceId", v); }}
                     options={invoiceOptions}
                     placeholder="— Without Invoice —"
                     searchPlaceholder="Type invoice no…"
@@ -603,22 +626,29 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                               value={l.itemId ?? ""}
                               onChange={(v) => {
                                 const it = (itemData?.items ?? []).find((x) => String(x.id) === v);
-                                patch({ itemId: it ? it.id : null, description: it ? `${it.code} — ${it.name}` : l.description, rate: l.rate || (it ? Number(isPurchase || isAdj ? it.costPrice : it.salePrice) : 0) });
-                                if (it && (docType === "SINV" || docType === "PINV")) void loadHistory(i, it.id);
-                                else if (!it && hist?.lineIdx === i) setHist(null);
+                                const remRate = it && isRet ? retRem?.[it.id]?.rate : undefined;
+                                patch({ itemId: it ? it.id : null, description: it ? `${it.code} — ${it.name}` : l.description, rate: l.rate || (remRate ?? (it ? Number(isPurchase || isAdj ? it.costPrice : it.salePrice) : 0)) });
+                                if (!it && hist?.lineIdx === i) setHist(null);
                                 // Completing the last row opens the next line automatically.
                                 if (it && i === lines.length - 1) setLines((prev) => [...prev, blankLine()]);
                               }}
-                              options={itemOptions}
+                              options={effectiveItemOptions}
                               placeholder={itemsLoading ? "Loading items…" : "🔍 Search item…"}
                               searchPlaceholder="Type code / name / brand…"
                               emptyText={itemsError ? "Items failed to load — use Retry above" : "No item matches"}
                             />
-                            {(docType === "SINV" || docType === "PINV") && l.itemId ? (
-                              <button type="button" className="mt-0.5 text-[10px] font-bold text-indigo-600 hover:underline"
-                                onClick={() => hist?.lineIdx === i ? setHist(null) : void loadHistory(i, l.itemId as number)}>
-                                📜 {hist?.lineIdx === i ? "History بند کریں" : "Price History"}
-                              </button>
+                            {HIST_DOCS.includes(docType) && l.itemId ? (
+                              <span className="mt-0.5 flex gap-1">
+                                <button type="button" title={isPurchase ? "اس وینڈر سے آخری خریداریاں (Price History)" : "اس کسٹمر کو آخری فروخت (Price History)"}
+                                  onClick={() => toggleHistory(i, l.itemId as number, "party")}
+                                  className={`rounded border px-1 py-px text-[10px] leading-tight ${hist?.lineIdx === i && hist.mode === "party" ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-300 bg-white text-slate-500 hover:text-indigo-700"}`}>🕘</button>
+                                <button type="button" title="آخری خریداریاں (Last Purchases)"
+                                  onClick={() => toggleHistory(i, l.itemId as number, "purchases")}
+                                  className={`rounded border px-1 py-px text-[10px] leading-tight ${hist?.lineIdx === i && hist.mode === "purchases" ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-300 bg-white text-slate-500 hover:text-indigo-700"}`}>🛒</button>
+                              </span>
+                            ) : null}
+                            {isRet && retRem && l.itemId && retRem[l.itemId] ? (
+                              <div className="text-[10px] font-bold text-amber-700">بقایا واپسی: {retRem[l.itemId].qty} — Rs {money(retRem[l.itemId].amount)}</div>
                             ) : null}
                           </td>
                           {isRet && (
@@ -647,7 +677,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                             </td>
                           )}
                           <td className="px-1 py-0.5">
-                            <input type="number" min={0} className={cellNumCls} value={l.qty} onChange={(e) => patch({ qty: Number(e.target.value) })} />
+                            <input type="number" min={0} max={isRet && retRem && l.itemId ? retRem[l.itemId]?.qty : undefined} className={cellNumCls} value={l.qty} onChange={(e) => { const v = Number(e.target.value); const rem = isRet && l.itemId ? retRem?.[l.itemId] : undefined; patch({ qty: rem ? Math.min(v, rem.qty) : v }); }} />
                           </td>
                           <td className="px-1 py-0.5">
                             <input type="number" min={0} step="0.01" className={cellNumCls} value={l.rate} onChange={(e) => patch({ rate: Number(e.target.value) })} />
@@ -715,28 +745,20 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                             <tr key={`hist-${i}`}>
                               <td colSpan={12} className="bg-indigo-50/70 px-3 py-2">
                                 <div className="mb-1.5 flex items-center justify-between">
-                                  <span className="text-[11px] font-extrabold text-indigo-900">📜 Price History — حالیہ لین دین</span>
+                                  <span className="text-[11px] font-extrabold text-indigo-900">{hist.mode === "purchases" ? "🛒 آخری خریداریاں — Last 5 Purchases" : isPurchase ? "🕘 اس وینڈر سے آخری خریداری — Price History" : "🕘 اس کسٹمر کو آخری فروخت — Price History"}</span>
                                   <span className="flex gap-2">
-                                    <button type="button" className="text-[11px] font-bold text-indigo-600 hover:underline" onClick={() => void loadHistory(i, hist.itemId)}>⟳ تازہ کریں</button>
+                                    <button type="button" className="text-[11px] font-bold text-indigo-600 hover:underline" onClick={() => void loadHistory(i, hist.itemId, hist.mode)}>⟳</button>
                                     <button type="button" className="font-bold text-rose-500 hover:text-rose-700" onClick={() => setHist(null)}>✕</button>
                                   </span>
                                 </div>
                                 {!hd ? <div className="text-[11px] text-slate-500">تاریخ لوڈ ہو رہی ہے…</div> : (
                                   <>
-                                    {hist.missingCustomer && docType === "SINV" && <div className="mb-2 rounded bg-amber-100 px-2 py-1 text-[11px] font-semibold text-amber-900">⚠️ پہلے کسٹمر منتخب کریں — پھر اسی کسٹمر کو آخری فروخت بھی دکھے گی۔</div>}
-                                    <div className="flex flex-wrap gap-4">
-                                      {docType === "SINV" ? (
-                                        <>
-                                          {sect("اس کسٹمر کو آخری فروخت — Last 5 sales to this customer", hd.partySales, false)}
-                                          {sect("آخری خریداریاں — Last 5 purchases (any vendor)", hd.purchases, true)}
-                                        </>
-                                      ) : (
-                                        <>
-                                          {sect("اس وینڈر سے آخری خریداری — Last 5 from this vendor", hd.partyPurchases, false)}
-                                          {sect("آخری خریداریاں — Last 5 purchases (any vendor)", hd.purchases, true)}
-                                        </>
-                                      )}
-                                    </div>
+                                    {hist.missingCustomer && hist.mode === "party" && <div className="mb-2 rounded bg-amber-100 px-2 py-1 text-[11px] font-semibold text-amber-900">⚠️ پہلے {isPurchase ? "وینڈر" : "کسٹمر"} منتخب کر کے آئٹم دوبارہ منتخب کریں — پھر اسی {isPurchase ? "وینڈر" : "کسٹمر"} کی تاریخ دکھے گی۔</div>}
+                                    {hist.mode === "purchases"
+                                      ? sect("کسی بھی وینڈر سے — Last 5 purchases", hd.purchases, true)
+                                      : isPurchase
+                                        ? sect("اس وینڈر سے — Last 5 purchases from this vendor", hd.partyPurchases, false)
+                                        : sect("اس کسٹمر کو — Last 5 sales to this customer", hd.partySales, false)}
                                   </>
                                 )}
                               </td>
@@ -852,7 +874,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                 <td className="px-2 py-1 text-right">
                   <input type="number" min={0} max={r.remaining} className="w-20 border-b border-slate-300 bg-transparent px-1 py-0.5 text-right text-sm outline-none focus:border-indigo-500"
                     value={r.qty || ""} placeholder="0" disabled={r.remaining <= 0}
-                    onChange={(e) => setConvRows(convRows.map((x, xi) => xi === i ? { ...x, qty: Math.max(0, Number(e.target.value) || 0) } : x))} />
+                    onChange={(e) => setConvRows(convRows.map((x, xi) => xi === i ? { ...x, qty: Math.min(x.remaining, Math.max(0, Number(e.target.value) || 0)) } : x))} />
                 </td>
                 <td className="px-2 py-1 text-right text-xs">{money(r.rate)}</td>
               </tr>
@@ -884,7 +906,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
             {view.document.status !== "Cancelled" && view.document.fbrStatus !== "synced" && (
               <Btn small tone="success" onClick={() => { const d = view.document; setView(null); triggerEdit(d); }}>✏️ Edit</Btn>
             )}
-            {CONVERT[view.document.docType] && view.document.status !== "Invoiced" && view.document.status !== "Cancelled" && (
+            {CONVERT[view.document.docType] && view.document.status !== "Cancelled" && (
               <Btn small tone="success" onClick={() => openConvert(view.document)}>🔄 {CONVERT[view.document.docType].label}</Btn>
             )}
             <span className="mx-1 text-slate-300">|</span>

@@ -189,7 +189,7 @@ export default function ItemLedgerPage() {
           </div>
 
           {/* Printable */}
-          <div className="hidden print:block">
+          <div className="print-area hidden print:block">
             <h1 className="text-center text-lg font-bold">Item Ledger — {data.item.code} {data.item.name}{data.item.nameUrdu ? ` · ${data.item.nameUrdu}` : ""}</h1>
             <p className="mb-3 text-center text-xs">Period: {from} to {to} · Opening: {data.openingQty} ({money(data.openingValue)}) · Closing: {data.closingQty} ({money(data.closingValue)})</p>
             <table className="w-full border-collapse text-[12px]">

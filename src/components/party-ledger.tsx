@@ -331,7 +331,7 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
           </div>
 
           {/* Printable statement */}
-          <div className="hidden print:block">
+          <div className="print-area hidden print:block">
             <h1 className="text-center text-lg font-bold">{title} — Account Statement</h1>
             <div className="mb-1 text-center text-sm"><b>{data.party.name}</b>{data.party.nameUrdu ? ` · ${data.party.nameUrdu}` : ""}</div>
             <div className="mb-3 text-center text-xs">Period: {from} to {to} · {[data.party.area, data.party.city].filter(Boolean).join(" · ")}</div>

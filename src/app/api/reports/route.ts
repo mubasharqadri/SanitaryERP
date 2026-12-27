@@ -328,6 +328,109 @@ export async function GET(req: Request) {
     return NextResponse.json({ rows, summary, warehouses: whRows });
   }
 
+  /* ---------- General Ledger (one account, optional party subledger filter) ---------- */
+  if (type === "generalLedger") {
+    const accId = Number(url.searchParams.get("accountId"));
+    const partyId = url.searchParams.get("partyId") ? Number(url.searchParams.get("partyId")) : null;
+    const branchParam = url.searchParams.get("branch") ?? ""; // "all" = consolidated, numeric = specific branch
+    const accRows = await db.select().from(accounts).where(and(eq(accounts.id, accId), accountScope)).limit(1);
+    if (!accRows[0]) return NextResponse.json({ error: "Account not found" }, { status: 404 });
+    const acc = accRows[0];
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const branchConds = [];
+    if (branchParam === "all") { if (su.companyId != null) branchConds.push(eq(vouchers.companyId, su.companyId)); }
+    else if (branchParam) branchConds.push(eq(vouchers.branchId, Number(branchParam)));
+    else if (voucherScope) branchConds.push(voucherScope);
+    const partyCond = partyId ? sql`(${voucherLines.partyId} = ${partyId} or ${vouchers.partyId} = ${partyId})` : undefined;
+    const baseConds = [eq(voucherLines.accountId, accId), eq(vouchers.status, "Posted"), ...branchConds, ...(partyCond ? [partyCond] : [])];
+    const openingRows = await db
+      .select({ dr: sql<string>`coalesce(sum(${voucherLines.debit}),0)`, cr: sql<string>`coalesce(sum(${voucherLines.credit}),0)` })
+      .from(voucherLines).innerJoin(vouchers, eq(voucherLines.voucherId, vouchers.id))
+      .where(and(...baseConds, sql`${vouchers.date} < ${from}`));
+    const openingDr = num(acc.openingDebit) + num(openingRows[0]?.dr);
+    const openingCr = num(acc.openingCredit) + num(openingRows[0]?.cr);
+    const lines = await db
+      .select({
+        id: voucherLines.id, date: vouchers.date, voucherNo: vouchers.voucherNo, voucherType: vouchers.voucherType,
+        narration: voucherLines.narration, vNarration: vouchers.narration, debit: voucherLines.debit, credit: voucherLines.credit,
+        linePartyId: voucherLines.partyId, voucherPartyId: vouchers.partyId, paymentMode: vouchers.paymentMode,
+      })
+      .from(voucherLines).innerJoin(vouchers, eq(voucherLines.voucherId, vouchers.id))
+      .where(and(...baseConds, gte(vouchers.date, from), lte(vouchers.date, to)))
+      .orderBy(vouchers.date, voucherLines.id);
+    const pIds = [...new Set(lines.map((l) => l.linePartyId ?? l.voucherPartyId).filter((x): x is number => !!x))];
+    const ps = pIds.length ? await db.select({ id: parties.id, name: parties.name }).from(parties).where(inArray(parties.id, pIds)) : [];
+    const pmap = new Map(ps.map((x) => [x.id, x.name]));
+    let run = openingDr - openingCr;
+    const ledger = lines.map((l) => {
+      run = r2(run + num(l.debit) - num(l.credit));
+      const pid = l.linePartyId ?? l.voucherPartyId;
+      return { ...l, partyName: pid ? pmap.get(pid) ?? "—" : "—", balance: run };
+    });
+    let partyInfo: { id: number; name: string; type: string } | null = null;
+    if (partyId) {
+      const pr = (await db.select({ id: parties.id, name: parties.name, type: parties.type }).from(parties).where(and(eq(parties.id, partyId), partyScope)).limit(1))[0];
+      partyInfo = pr ?? null;
+    }
+    return NextResponse.json({
+      account: acc, party: partyInfo, from, to,
+      openingBalance: r2(openingDr - openingCr),
+      periodDr: r2(lines.reduce((a, l) => a + num(l.debit), 0)),
+      periodCr: r2(lines.reduce((a, l) => a + num(l.credit), 0)),
+      closingBalance: r2(run), ledger,
+    });
+  }
+
+  /* ---------- Order fulfillment: SO→SINV / PO→PINV remaining quantities ---------- */
+  if (type === "orderPending") {
+    const kind = (url.searchParams.get("kind") ?? "SO").toUpperCase() === "PO" ? "PO" : "SO";
+    const target = kind === "SO" ? "SINV" : "PINV";
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const orders = await db.select().from(documents)
+      .where(and(docScope, eq(documents.docType, kind), sql`${documents.status} != 'Cancelled'`))
+      .orderBy(desc(documents.date), desc(documents.id)).limit(500);
+    const orderIds = orders.map((o) => o.id);
+    const olines = orderIds.length ? await db.select().from(documentLines).where(inArray(documentLines.documentId, orderIds)).orderBy(documentLines.id) : [];
+    const lineIds = olines.map((l) => l.id);
+    const delivered = new Map<number, number>();
+    if (lineIds.length) {
+      const tlines = await db.select({ sourceLineId: documentLines.sourceLineId, qty: documentLines.qty, documentId: documentLines.documentId })
+        .from(documentLines).innerJoin(documents, eq(documentLines.documentId, documents.id))
+        .where(and(inArray(documentLines.sourceLineId, lineIds), eq(documents.docType, target), sql`${documents.status} != 'Cancelled'`));
+      for (const t of tlines) if (t.sourceLineId) delivered.set(t.sourceLineId, r2((delivered.get(t.sourceLineId) ?? 0) + num(t.qty)));
+    }
+    const pIds = [...new Set(orders.map((o) => o.partyId).filter((x): x is number => !!x))];
+    const ps = pIds.length ? await db.select({ id: parties.id, name: parties.name }).from(parties).where(inArray(parties.id, pIds)) : [];
+    const pmap = new Map(ps.map((x) => [x.id, x.name]));
+    const byOrder = new Map<number, typeof olines>();
+    for (const l of olines) { const arr = byOrder.get(l.documentId) ?? []; arr.push(l); byOrder.set(l.documentId, arr); }
+    let totOrdered = 0, totDeliveredAmt = 0, totRemainingAmt = 0, complete = 0, partial = 0, pending = 0;
+    const rows = orders.map((o) => {
+      const ls = (byOrder.get(o.id) ?? []).map((l) => {
+        const ordered = num(l.qty);
+        const del = delivered.get(l.id) ?? 0;
+        const remaining = r2(ordered - del);
+        const orderedAmt = num(l.amount);
+        const rate = ordered > 0 ? orderedAmt / ordered : num(l.rate);
+        totOrdered = r2(totOrdered + orderedAmt);
+        totDeliveredAmt = r2(totDeliveredAmt + r2(del * rate));
+        totRemainingAmt = r2(totRemainingAmt + r2(Math.max(remaining, 0) * rate));
+        return { lineId: l.id, itemId: l.itemId, description: l.description, qty: ordered, unit: l.unit, rate: num(l.rate), amount: orderedAmt, delivered: del, remaining, deliveredAmount: r2(del * rate), remainingAmount: r2(Math.max(remaining, 0) * rate) };
+      });
+      const anyDel = ls.some((x) => x.delivered > 0);
+      const allDone = ls.length > 0 && ls.every((x) => x.remaining <= 0);
+      const derived = allDone ? "Complete" : anyDel ? "Partially Delivered" : "Pending";
+      if (derived === "Complete") complete++; else if (derived === "Partially Delivered") partial++; else pending++;
+      return {
+        id: o.id, docNo: o.docNo, date: String(o.date).slice(0, 10), status: o.status, derivedStatus: derived,
+        partyId: o.partyId, partyName: o.partyId ? pmap.get(o.partyId) ?? "—" : "—",
+        grandTotal: num(o.grandTotal), validUntil: o.validUntil ? String(o.validUntil).slice(0, 10) : null,
+        lines: ls,
+      };
+    });
+    return NextResponse.json({ kind, target, rows, summary: { orders: rows.length, complete, partial, pending, orderedValue: totOrdered, deliveredValue: totDeliveredAmt, remainingValue: totRemainingAmt } });
+  }
+
   if (type === "sales" || type === "purchases") {
     const types = type === "sales" ? ["SINV", "POS", "SRET"] : ["PINV", "PRET"];
     const docs = await db.select().from(documents)
@@ -547,7 +650,7 @@ export async function GET(req: Request) {
       })
       .from(voucherLines)
       .innerJoin(vouchers, eq(voucherLines.voucherId, vouchers.id))
-      .where(and(eq(voucherLines.accountId, accId), voucherScope, gte(vouchers.date, from), lte(vouchers.date, to)))
+      .where(and(eq(voucherLines.accountId, accId), voucherScope, eq(vouchers.status, "Posted"), gte(vouchers.date, from), lte(vouchers.date, to)))
       .orderBy(vouchers.date, voucherLines.id);
 
     let run = openingDr - openingCr;
