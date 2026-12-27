@@ -119,7 +119,7 @@ export async function POST(req: Request) {
     }
   }
   if (entity === "salesmen") {
-    const rows = await db.insert(salesmen).values({ name: d.name, phone: d.phone || null, area: d.area || null, commissionRate: String(d.commissionRate ?? 0), active: d.active ?? true, pictures: d.pictures || null, documents: d.documents || null }).returning();
+    const rows = await db.insert(salesmen).values({ name: d.name, phone: d.phone || null, area: d.area || null, commissionRate: String(d.commissionRate ?? 0), active: d.active ?? true, pictures: d.pictures || null, documents: d.documents || null, companyId: (user as unknown as { companyId?: number | null }).companyId ?? null, branchId: (user as unknown as { branchId?: number | null }).branchId ?? null }).returning();
     await audit(user.id, user.username, "create", "salesmen", String(rows[0].id), rows[0]);
     return NextResponse.json({ row: rows[0] });
   }

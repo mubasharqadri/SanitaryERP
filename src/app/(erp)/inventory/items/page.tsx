@@ -27,19 +27,52 @@ export default function ItemsPage() {
 
   const list = (data?.items ?? []).filter((i) => !q || (i.name + i.code + (i.brand ?? "") + (i.color ?? "") + (i.hsCode ?? "")).toLowerCase().includes(q.toLowerCase()));
 
+  const [lastId, setLastId] = useState<number | null>(null);
+  const [navQ, setNavQ] = useState("");
+  function openItem(i: Item) {
+    setEdit(i); setLastId(i.id);
+    setForm({ code: i.code, barcode: i.barcode ?? "", name: i.name, category: i.category, brand: i.brand ?? "", model: i.model ?? "", unit: i.unit, size: i.size ?? "", color: i.color ?? "", design: i.design ?? "", origin: i.origin, featured: i.featured, costPrice: Number(i.costPrice), salePrice: Number(i.salePrice), reorderLevel: Number(i.reorderLevel), openingStock: Number(i.openingStock), hsCode: i.hsCode ?? "", taxClass: i.taxClass ?? "standard", taxRate: Number(i.taxRate ?? 18), documents: i.documents ?? "", pictures: i.pictures ?? "", warehouseId: "", active: i.active });
+    setShow(true);
+  }
+  function navItem(dir: 1 | -1) {
+    const all = data?.items ?? [];
+    if (!all.length) return setMsg("!کوئی items نہیں");
+    const cur = edit?.id ?? lastId;
+    const idx = all.findIndex((x) => x.id === cur);
+    const t = idx < 0 ? (dir > 0 ? all[0] : all[all.length - 1]) : all[idx + dir];
+    if (!t) return setMsg(dir < 0 ? "!یہ پہلا item ہے" : "!یہ آخری item ہے");
+    openItem(t);
+  }
+  function jumpItem() {
+    const query = navQ.trim().toLowerCase();
+    if (!query) return;
+    const all = data?.items ?? [];
+    const hit = all.find((x) => x.code.toLowerCase() === query || (x.barcode ?? "").toLowerCase() === query) ?? all.find((x) => x.name.toLowerCase().includes(query) || x.code.toLowerCase().includes(query));
+    if (!hit) return setMsg(`"${navQ}" نہیں ملا`);
+    openItem(hit); setNavQ("");
+  }
+  function newItem() { setEdit(null); setForm({ ...EMPTY, warehouseId: whData?.rows[0] ? String(whData.rows[0].id) : "" }); setShow(true); }
+
   async function save() {
     if (!form.code || !form.name) return setMsg("!Code and Name are required");
     try {
-      if (edit) await api("/api/items", { method: "PUT", body: JSON.stringify({ id: edit.id, item: form }) });
-      else await api("/api/items", { method: "POST", body: JSON.stringify({ item: form }) });
-      setShow(false); setEdit(null); setForm({ ...EMPTY }); reload(); setMsg("Saved ✓");
+      const isEdit = !!edit;
+      const res = isEdit
+        ? await api<{ item: Item }>("/api/items", { method: "PUT", body: JSON.stringify({ id: edit.id, item: form }) })
+        : await api<{ item: Item }>("/api/items", { method: "POST", body: JSON.stringify({ item: form }) });
+      const nid = res.item?.id ?? edit?.id ?? null;
+      reload();
+      setMsg(`Saved ${String(form.code)} ✓ — اگلا item درج کریں، یا Prev/Next/Search سے دیکھیں`);
+      if (isEdit) { if (nid) setLastId(nid); }
+      else { setEdit(null); setForm({ ...EMPTY, warehouseId: whData?.rows[0] ? String(whData.rows[0].id) : "" }); if (nid) setLastId(nid); }
+      setShow(true);
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Save failed")); }
   }
 
   return (
     <div>
       <PageHead title="📦 Items & Catalog" sub={`${list.length} items · live stock from ledger · HS codes for FBR invoices`}
-        actions={<><SearchInput value={q} onChange={setQ} placeholder="Search items…" /><Btn onClick={() => { setEdit(null); setForm({ ...EMPTY, warehouseId: whData?.rows[0] ? String(whData.rows[0].id) : "" }); setShow(true); }}>+ New Item</Btn></>} />
+        actions={<><SearchInput value={q} onChange={setQ} placeholder="Search items…" /><Btn onClick={newItem}>+ New Item</Btn></>} />
       {loading ? <div className="text-slate-500">Loading…</div> : (
         <Table head={["Code", "Name", "HS Code", "Tax Class", "Origin", "Cost", "Sale", "Stock", "Sold/mo", "Actions"]}>
           {list.map((i) => (
@@ -65,7 +98,7 @@ export default function ItemsPage() {
               <td className="px-3 py-2">{i.sold30}</td>
               <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
                 <button className="text-xs font-semibold text-indigo-600 hover:underline" onClick={() => setViewItem(i)}>View</button>
-                <button className="text-xs font-semibold text-slate-600 hover:underline" onClick={() => { setEdit(i); setForm({ code: i.code, barcode: i.barcode ?? "", name: i.name, category: i.category, brand: i.brand ?? "", model: i.model ?? "", unit: i.unit, size: i.size ?? "", color: i.color ?? "", design: i.design ?? "", origin: i.origin, featured: i.featured, costPrice: Number(i.costPrice), salePrice: Number(i.salePrice), reorderLevel: Number(i.reorderLevel), openingStock: Number(i.openingStock), hsCode: i.hsCode ?? "", taxClass: i.taxClass ?? "standard", taxRate: Number(i.taxRate ?? 18), documents: i.documents ?? "", pictures: i.pictures ?? "", warehouseId: "", active: i.active }); setShow(true); }}>Edit</button>
+                <button className="text-xs font-semibold text-slate-600 hover:underline" onClick={() => openItem(i)}>Edit</button>
                 <button className="text-xs font-semibold text-rose-600 hover:underline" onClick={async () => { if (!confirm(`Delete ${i.code}?`)) return; try { await api(`/api/items?id=${i.id}`, { method: "DELETE" }); reload(); } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Delete failed")); } }}>Delete</button>
               </td>
             </tr>
@@ -75,6 +108,16 @@ export default function ItemsPage() {
       {show && (
         <Modal title={edit ? "Edit Item" : "New Item"} onClose={() => setShow(false)} wide>
           <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 px-3 py-2">
+              <Btn small tone="ghost" onClick={() => navItem(-1)}>◀ Prev</Btn>
+              <Btn small tone="ghost" onClick={() => navItem(1)}>Next ▶</Btn>
+              <Btn small tone="success" onClick={newItem}>+ New Item</Btn>
+              <span className="flex items-center gap-1">
+                <input value={navQ} onChange={(e) => setNavQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") jumpItem(); }}
+                  placeholder="🔍 Code/Barcode/Name + Enter" className="w-52 rounded-lg border border-slate-300 px-2 py-1.5 text-sm outline-none focus:border-indigo-500" />
+                <Btn small tone="ghost" onClick={jumpItem}>Search</Btn>
+              </span>
+            </div>
             <div className="grid gap-3 sm:grid-cols-3">
               <Field label="Code *"><input className={inputCls} value={String(form.code)} onChange={(e) => set("code", e.target.value)} /></Field>
               <Field label="Barcode"><input className={inputCls} value={String(form.barcode)} onChange={(e) => set("barcode", e.target.value)} /></Field>

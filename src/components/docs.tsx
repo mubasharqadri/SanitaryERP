@@ -26,6 +26,7 @@ export type Doc = {
   fbrStatus: string; fbrInvoiceNo: string | null; fbrUsin: string | null; fbrSyncedAt: string | null; fbrQr: string | null;
 };
 type DocLine = {
+  id?: number;
   itemId?: number | null; description?: string; qty: number; unit?: string; rate: number;
   discountPct?: number; discountAmt?: number; amount?: number; returnCondition?: string;
   itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; salesTax?: number;
@@ -80,7 +81,8 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
 
   const [show, setShow] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
-  const [view, setView] = useState<{ document: Doc; lines: DocLine[] } | null>(null);
+  const [view, setView] = useState<{ document: Doc; lines: DocLine[]; delivery?: { lines: Array<{ lineId: number; description: string | null; ordered: number; delivered: number; remaining: number }>; invoices: Array<{ id: number; docNo: string; docType: string; date: string; grandTotal: string }> } } | null>(null);
+  const [viewQ, setViewQ] = useState("");
   const [viewKind, setViewKind] = useState<"doc" | "challan">("doc");
   const [syncing, setSyncing] = useState<number | null>(null);
   const [h, setH] = useState({ partyId: "", warehouseId: "", salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "", biltyNo: "", biltyDate: "", driverName: "", driverPhone: "" });
@@ -142,7 +144,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   function resetForm() {
     setEditId(null);
     setH({ partyId: "", warehouseId: (whData?.rows[0]?.id ? String(whData.rows[0].id) : ""), salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "", biltyNo: "", biltyDate: "", driverName: "", driverPhone: "" });
-    setLines([]);
+    setLines([blankLine()]);
     setShow(true);
   }
 
@@ -273,14 +275,48 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     finally { setSyncing(null); }
   }
 
-  async function convert(d: Doc) {
-    const c = CONVERT[d.docType];
-    if (!c) return;
-    if (!confirm(`Convert ${d.docNo} to ${c.target}?`)) return;
+  type ConvRow = { lineId: number; description: string; ordered: number; delivered: number; remaining: number; qty: number; rate: number };
+  const [convDoc, setConvDoc] = useState<Doc | null>(null);
+  const [convRows, setConvRows] = useState<ConvRow[]>([]);
+  const [convBusy, setConvBusy] = useState(false);
+  async function openConvert(d: Doc) {
+    if (!CONVERT[d.docType]) return;
     try {
-      const res = await api<{ document: Doc }>("/api/documents", { method: "POST", body: JSON.stringify({ action: "convert", id: d.id, target: c.target }) });
-      reload(); setMsg(`Created ${res.document.docNo} ✓`);
+      const det = await api<{ document: Doc; lines: DocLine[]; delivery?: { lines: Array<{ lineId: number; delivered: number }> } }>(`/api/documents?id=${d.id}`);
+      const delMap: Record<number, number> = {};
+      for (const l of det.delivery?.lines ?? []) delMap[l.lineId] = l.delivered;
+      setConvRows(det.lines.map((l) => {
+        const ordered = Number(l.qty); const delivered = delMap[l.id ?? -1] ?? 0;
+        const remaining = Math.max(0, Math.round((ordered - delivered) * 1000) / 1000);
+        return { lineId: l.id ?? 0, description: l.description ?? "", ordered, delivered, remaining, qty: remaining, rate: Number(l.rate) };
+      }));
+      setConvDoc(d);
+    } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Load failed")); }
+  }
+  async function convert(d: Doc) { return openConvert(d); }
+  async function doConvert() {
+    if (!convDoc) return;
+    const lines = convRows.filter((r) => r.qty > 0).map((r) => ({ sourceLineId: r.lineId, qty: r.qty }));
+    if (!lines.length) return setMsg("!کم از کم ایک لائن کی qty درج کریں");
+    setConvBusy(true);
+    try {
+      const res = await api<{ document: Doc }>("/api/documents", { method: "POST", body: JSON.stringify({ action: "convert", id: convDoc.id, target: CONVERT[convDoc.docType].target, lines }) });
+      setConvDoc(null); reload(); setMsg(`Created ${res.document.docNo} ✓`);
+      setViewKind("doc"); setView(await api(`/api/documents?id=${res.document.id}`));
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Convert failed")); }
+    finally { setConvBusy(false); }
+  }
+  async function jumpToDoc(q: string) {
+    const query = q.trim().toLowerCase();
+    if (!query) return;
+    try {
+      const fresh = await api<{ documents: Doc[] }>(`/api/documents?type=${docType}`);
+      const hit = fresh.documents.find((d) => d.docNo.toLowerCase() === query) ?? fresh.documents.find((d) => d.docNo.toLowerCase().includes(query));
+      if (!hit) return setMsg(`"${q}" — اس type میں کوئی دستاویز نہیں ملی`);
+      setViewKind("doc");
+      setView(await api(`/api/documents?id=${hit.id}`));
+      setViewQ("");
+    } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Search failed")); }
   }
 
   const partyName = (id: number | null) => (partyData?.parties ?? []).find((p) => p.id === id)?.name ?? (id ? "#" + id : "—");
@@ -330,7 +366,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                 <td className="px-3 py-2 text-xs font-semibold text-slate-500">{parentNo ? `⛓️ ${parentNo}` : "—"}</td>
                 <td className="px-3 py-2 text-right font-bold">{money(d.grandTotal)}</td>
                 {showFbr && <td className="px-3 py-2"><FbrStatusBadge status={d.fbrStatus} />{d.fbrInvoiceNo && <div className="font-mono text-[10px] text-slate-500">{d.fbrInvoiceNo}</div>}</td>}
-                <td className="px-3 py-2"><Badge tone={d.status === "Cancelled" ? "red" : d.status === "Open" ? "amber" : "green"}>{d.status}</Badge></td>
+                <td className="px-3 py-2"><Badge tone={d.status === "Cancelled" ? "red" : d.status === "Open" || d.status.startsWith("Partially") ? "amber" : "green"}>{d.status}</Badge></td>
                 <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
                   <button className="text-xs font-semibold text-indigo-600 hover:underline" onClick={async () => { setViewKind("doc"); setView(await api(`/api/documents?id=${d.id}`)); }}>👁 View</button>
                   {d.fbrStatus !== "synced" && d.status !== "Cancelled" && (
@@ -674,6 +710,37 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
         </Modal>
       )}
 
+      {convDoc && (
+        <Modal title={`🔄 ${CONVERT[convDoc.docType].label} — ${convDoc.docNo}`} onClose={() => setConvDoc(null)}>
+          <div className="mb-2 text-xs text-slate-500">
+            اس آرڈر کی ہر لائن کی <b>اس بار بھیجی/وصول ہونے والی qty</b> لکھیں۔ باقی qty اسی آرڈر میں باقی رہے گی اور اگلی invoice اس سے بن سکے گی (جزوی ترسیل)۔ Qty = 0 والی لائن شامل نہیں ہوگی۔
+          </div>
+          <Table head={["Item", "Ordered", "Delivered", "Remaining", "اس بار Qty", "Rate"]}>
+            {convRows.map((r, i) => (
+              <tr key={r.lineId} className={r.remaining <= 0 ? "opacity-50" : ""}>
+                <td className="px-2 py-1 text-xs font-medium">{r.description || "—"}</td>
+                <td className="px-2 py-1 text-right text-xs">{r.ordered}</td>
+                <td className="px-2 py-1 text-right text-xs text-emerald-700">{r.delivered}</td>
+                <td className="px-2 py-1 text-right text-xs font-bold text-indigo-700">{r.remaining}</td>
+                <td className="px-2 py-1 text-right">
+                  <input type="number" min={0} max={r.remaining} className="w-20 border-b border-slate-300 bg-transparent px-1 py-0.5 text-right text-sm outline-none focus:border-indigo-500"
+                    value={r.qty || ""} placeholder="0" disabled={r.remaining <= 0}
+                    onChange={(e) => setConvRows(convRows.map((x, xi) => xi === i ? { ...x, qty: Math.max(0, Number(e.target.value) || 0) } : x))} />
+                </td>
+                <td className="px-2 py-1 text-right text-xs">{money(r.rate)}</td>
+              </tr>
+            ))}
+          </Table>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <Btn small tone="ghost" onClick={() => setConvRows(convRows.map((r) => ({ ...r, qty: r.remaining })))}>✓ Remaining سب (Full)</Btn>
+            <div className="flex gap-2">
+              <Btn tone="ghost" onClick={() => setConvDoc(null)}>Cancel</Btn>
+              <Btn tone="success" onClick={doConvert} disabled={convBusy}>{convBusy ? "Creating…" : `🔄 ${CONVERT[convDoc.docType].target} بنائیں`}</Btn>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {view && (
         <Modal title={`${view.document.docType} ${view.document.docNo}`} onClose={() => setView(null)} full>
           <div className="no-print mb-3 flex flex-wrap items-center gap-2">
@@ -687,10 +754,22 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                 {viewKind === "challan" ? "🧾 Invoice" : "🚚 Delivery Challan"}
               </Btn>
             )}
+            {view.document.status !== "Cancelled" && view.document.fbrStatus !== "synced" && (
+              <Btn small tone="success" onClick={() => { const d = view.document; setView(null); triggerEdit(d); }}>✏️ Edit</Btn>
+            )}
+            {CONVERT[view.document.docType] && view.document.status !== "Invoiced" && view.document.status !== "Cancelled" && (
+              <Btn small tone="success" onClick={() => openConvert(view.document)}>🔄 {CONVERT[view.document.docType].label}</Btn>
+            )}
             <span className="mx-1 text-slate-300">|</span>
             <Btn small tone="ghost" onClick={() => navView(-1)}>◀ Prev</Btn>
             <Btn small tone="ghost" onClick={() => navView(1)}>Next ▶</Btn>
             <Btn small tone="success" onClick={() => { setView(null); resetForm(); }}>+ New {title}</Btn>
+            <span className="flex items-center gap-1">
+              <input value={viewQ} onChange={(e) => setViewQ(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") jumpToDoc(viewQ); }}
+                placeholder="🔍 Doc No + Enter" className="w-44 rounded-lg border border-slate-300 px-2 py-1.5 text-sm outline-none focus:border-indigo-500" />
+              <Btn small tone="ghost" onClick={() => jumpToDoc(viewQ)}>Search</Btn>
+            </span>
           </div>
           {viewKind === "challan" && view.document.docType !== "ADJ" ? (
             <ChallanPrint view={view} partyName={partyName(view.document.partyId)} ctx={printCtx} />
@@ -705,6 +784,33 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
           />
           )}
 
+
+          {view.delivery && view.delivery.lines.length > 0 && (
+            <div className="mt-4 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3">
+              <h3 className="mb-2 text-xs font-bold text-indigo-900">🚚 Delivery Progress — اس آرڈر سے اب تک کی ترسیل / وصولی</h3>
+              <Table head={["Item", "Ordered", "Delivered", "Remaining"]}>
+                {view.delivery.lines.map((l) => (
+                  <tr key={l.lineId} className={l.remaining <= 0 ? "text-slate-400" : ""}>
+                    <td className="px-2 py-1 text-xs">{l.description ?? "—"}</td>
+                    <td className="px-2 py-1 text-right text-xs">{l.ordered}</td>
+                    <td className="px-2 py-1 text-right text-xs font-bold text-emerald-700">{l.delivered}</td>
+                    <td className="px-2 py-1 text-right text-xs font-bold text-indigo-700">{l.remaining}</td>
+                  </tr>
+                ))}
+              </Table>
+              {view.delivery.invoices.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
+                  <span className="font-bold text-slate-500">Linked documents:</span>
+                  {view.delivery.invoices.map((iv) => (
+                    <button key={iv.id} className="rounded bg-white px-2 py-0.5 font-mono font-bold text-indigo-700 shadow-sm hover:underline"
+                      onClick={async () => { setViewKind("doc"); setView(await api(`/api/documents?id=${iv.id}`)); }}>
+                      {iv.docNo} · {money(iv.grandTotal)}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Render attached files for commercial documents */}
           {view.document.documents && (

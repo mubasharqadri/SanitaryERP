@@ -85,6 +85,13 @@
       "when": 1798295034790,
       "tag": "0011_receipts_payments_promises",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1798350308564,
+      "tag": "0012_partial_delivery_recovery",
+      "breakpoints": true
     }
   ]
 }
