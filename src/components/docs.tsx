@@ -860,28 +860,28 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       )}
 
       {convDoc && (
-        <Modal title={`🔄 ${CONVERT[convDoc.docType].label} — ${convDoc.docNo}`} onClose={() => setConvDoc(null)}>
-          <div className="mb-2 text-xs text-slate-500">
+        <Modal title={`🔄 ${CONVERT[convDoc.docType].label} — ${convDoc.docNo}`} onClose={() => setConvDoc(null)} full>
+          <div className="mb-4 text-sm leading-relaxed text-slate-600">
             اس آرڈر کی ہر لائن کی <b>اس بار بھیجی/وصول ہونے والی qty</b> لکھیں۔ باقی qty اسی آرڈر میں باقی رہے گی اور اگلی invoice اس سے بن سکے گی (جزوی ترسیل)۔ Qty = 0 والی لائن شامل نہیں ہوگی۔
           </div>
           <Table head={["Item", "Ordered", "Delivered", "Remaining", "اس بار Qty", "Rate"]}>
             {convRows.map((r, i) => (
               <tr key={r.lineId} className={r.remaining <= 0 ? "opacity-50" : ""}>
-                <td className="px-2 py-1 text-xs font-medium">{r.description || "—"}</td>
-                <td className="px-2 py-1 text-right text-xs">{r.ordered}</td>
-                <td className="px-2 py-1 text-right text-xs text-emerald-700">{r.delivered}</td>
-                <td className="px-2 py-1 text-right text-xs font-bold text-indigo-700">{r.remaining}</td>
-                <td className="px-2 py-1 text-right">
-                  <input type="number" min={0} max={r.remaining} className="w-20 border-b border-slate-300 bg-transparent px-1 py-0.5 text-right text-sm outline-none focus:border-indigo-500"
+                <td className="px-3 py-2.5 text-sm font-medium">{r.description || "—"}</td>
+                <td className="px-3 py-2.5 text-right text-sm">{r.ordered}</td>
+                <td className="px-3 py-2.5 text-right text-sm text-emerald-700">{r.delivered}</td>
+                <td className="px-3 py-2.5 text-right text-sm font-bold text-indigo-700">{r.remaining}</td>
+                <td className="px-3 py-2.5 text-right">
+                  <input type="number" min={0} max={r.remaining} className="w-32 border-b-2 border-slate-300 bg-transparent px-2 py-1.5 text-right text-base font-semibold outline-none focus:border-indigo-500"
                     value={r.qty || ""} placeholder="0" disabled={r.remaining <= 0}
                     onChange={(e) => setConvRows(convRows.map((x, xi) => xi === i ? { ...x, qty: Math.min(x.remaining, Math.max(0, Number(e.target.value) || 0)) } : x))} />
                 </td>
-                <td className="px-2 py-1 text-right text-xs">{money(r.rate)}</td>
+                <td className="px-3 py-2.5 text-right text-sm">{money(r.rate)}</td>
               </tr>
             ))}
           </Table>
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-            <Btn small tone="ghost" onClick={() => setConvRows(convRows.map((r) => ({ ...r, qty: r.remaining })))}>✓ Remaining سب (Full)</Btn>
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+            <Btn tone="ghost" onClick={() => setConvRows(convRows.map((r) => ({ ...r, qty: r.remaining })))}>✓ Remaining سب (Full)</Btn>
             <div className="flex gap-2">
               <Btn tone="ghost" onClick={() => setConvDoc(null)}>Cancel</Btn>
               <Btn tone="success" onClick={doConvert} disabled={convBusy}>{convBusy ? "Creating…" : `🔄 ${CONVERT[convDoc.docType].target} بنائیں`}</Btn>
