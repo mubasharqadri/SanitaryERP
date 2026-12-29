@@ -133,6 +133,7 @@ export const MENU_KEYS = [
   "chart",
   "vouchers",
   "cheque_clearance",
+  "negative_stock",
   "trial",
   "pl",
   "balance_sheet",

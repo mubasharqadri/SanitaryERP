@@ -1,22 +1,49 @@
 "use client";
 import { useState } from "react";
-import { api, useApi, PageHead, Btn, Field, inputCls, SearchInput, Table, Badge, Modal, money, useToast, MultiFileUploader, MultiImageUploader } from "@/components/erp";
+import { api, useApi, PageHead, Btn, Field, inputCls, SearchInput, SearchSelect, type SearchOption, Table, Badge, Modal, money, useToast, MultiFileUploader, MultiImageUploader } from "@/components/erp";
 import { UploadedImage } from "@/components/UploadedImage";
 
 type Item = {
   id: number; code: string; barcode: string | null; name: string; nameUrdu?: string | null; category: string; brand: string | null;
   model: string | null; unit: string; size: string | null; color: string | null; design: string | null;
+  brandId?: number | null; categoryId?: number | null; colorId?: number | null; unitId?: number | null; sizeId?: number | null; designId?: number | null;
   origin: string; featured: boolean; costPrice: string; salePrice: string; reorderLevel: string;
   openingStock: string; hsCode: string | null; taxClass: string; taxRate: string; documents: string | null; pictures: string | null;
   active: boolean; stock: number; sold30: number; soldTotal: number;
 };
-const EMPTY = { code: "", barcode: "", name: "", nameUrdu: "", category: "Sanitary Ware", brand: "", model: "", unit: "PCS", size: "", color: "", design: "", origin: "Local", featured: false, costPrice: 0, salePrice: 0, reorderLevel: 5, openingStock: 0, hsCode: "", taxClass: "standard", taxRate: 18, documents: "", pictures: "", warehouseId: "", active: true };
+const EMPTY = { code: "", barcode: "", name: "", nameUrdu: "", category: "Sanitary Ware", brand: "", categoryId: "", brandId: "", model: "", unit: "PCS", unitId: "", size: "", sizeId: "", color: "", colorId: "", design: "", designId: "", origin: "Local", featured: false, costPrice: 0, salePrice: 0, reorderLevel: 5, openingStock: 0, hsCode: "", taxClass: "standard", taxRate: 18, documents: "", pictures: "", warehouseId: "", active: true };
+
+type LkRow = { id: number; name: string; nameUrdu?: string | null; active: boolean };
 
 const TAX_LABEL: Record<string, string> = { standard: "Standard", reduced: "Reduced", zero: "Zero-rated", exempt: "Exempt" };
 
 export default function ItemsPage() {
   const { data, loading, reload } = useApi<{ items: Item[]; categories: string[] }>("/api/items");
   const { data: whData } = useApi<{ rows: Array<{ id: number; name: string }> }>("/api/admin?entity=warehouses");
+  const { data: lkData, reload: reloadLk } = useApi<Record<string, LkRow[]>>("/api/lookups?type=all");
+  const lkOpts = (key: string): SearchOption[] => (lkData?.[key] ?? [])
+    .filter((r) => r.active)
+    .map((r) => ({ value: r.id, label: `${r.name}${r.nameUrdu ? ` — ${r.nameUrdu}` : ""}`, keywords: `${r.name} ${r.nameUrdu ?? ""}` }));
+  const lkIdByName = (key: string, name?: string | null) => {
+    if (!name) return "";
+    const hit = (lkData?.[key] ?? []).find((r) => r.name.trim().toLowerCase() === name.trim().toLowerCase());
+    return hit ? String(hit.id) : "";
+  };
+  async function createLookup(type: string, name: string, idKey: string, textKey: string) {
+    try {
+      const r = await api<{ row: { id: number; name: string } }>("/api/lookups", { method: "POST", body: JSON.stringify({ type, name }) });
+      reloadLk();
+      set(idKey, String(r.row.id)); set(textKey, r.row.name);
+      setMsg(`"${r.row.name}" نیا بن گیا ✓`);
+    } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Lookup create failed")); }
+  }
+  function pickLookup(idKey: string, textKey: string, opts: SearchOption[]) {
+    return (v: string) => {
+      set(idKey, v);
+      const hit = opts.find((o) => String(o.value) === String(v));
+      if (hit) set(textKey, hit.label.split(" — ")[0]);
+    };
+  }
   const [q, setQ] = useState("");
   const [show, setShow] = useState(false);
   const [edit, setEdit] = useState<Item | null>(null);
@@ -31,7 +58,7 @@ export default function ItemsPage() {
   const [navQ, setNavQ] = useState("");
   function openItem(i: Item) {
     setEdit(i); setLastId(i.id);
-    setForm({ code: i.code, barcode: i.barcode ?? "", name: i.name, nameUrdu: i.nameUrdu ?? "", category: i.category, brand: i.brand ?? "", model: i.model ?? "", unit: i.unit, size: i.size ?? "", color: i.color ?? "", design: i.design ?? "", origin: i.origin, featured: i.featured, costPrice: Number(i.costPrice), salePrice: Number(i.salePrice), reorderLevel: Number(i.reorderLevel), openingStock: Number(i.openingStock), hsCode: i.hsCode ?? "", taxClass: i.taxClass ?? "standard", taxRate: Number(i.taxRate ?? 18), documents: i.documents ?? "", pictures: i.pictures ?? "", warehouseId: "", active: i.active });
+    setForm({ code: i.code, barcode: i.barcode ?? "", name: i.name, nameUrdu: i.nameUrdu ?? "", category: i.category, brand: i.brand ?? "", categoryId: i.categoryId ? String(i.categoryId) : lkIdByName("categories", i.category), brandId: i.brandId ? String(i.brandId) : lkIdByName("brands", i.brand), model: i.model ?? "", unit: i.unit, unitId: i.unitId ? String(i.unitId) : lkIdByName("units", i.unit), size: i.size ?? "", sizeId: i.sizeId ? String(i.sizeId) : lkIdByName("sizes", i.size), color: i.color ?? "", colorId: i.colorId ? String(i.colorId) : lkIdByName("colors", i.color), design: i.design ?? "", designId: i.designId ? String(i.designId) : lkIdByName("designs", i.design), origin: i.origin, featured: i.featured, costPrice: Number(i.costPrice), salePrice: Number(i.salePrice), reorderLevel: Number(i.reorderLevel), openingStock: Number(i.openingStock), hsCode: i.hsCode ?? "", taxClass: i.taxClass ?? "standard", taxRate: Number(i.taxRate ?? 18), documents: i.documents ?? "", pictures: i.pictures ?? "", warehouseId: "", active: i.active });
     setShow(true);
   }
   function navItem(dir: 1 | -1) {
@@ -123,17 +150,13 @@ export default function ItemsPage() {
               <Field label="Barcode"><input className={inputCls} value={String(form.barcode)} onChange={(e) => set("barcode", e.target.value)} /></Field>
               <Field label="Name *"><input className={inputCls} value={String(form.name)} onChange={(e) => set("name", e.target.value)} /></Field>
               <Field label="Name (اردو)"><input className={inputCls} dir="rtl" value={String(form.nameUrdu ?? "")} onChange={(e) => set("nameUrdu", e.target.value)} placeholder="آئٹم کا نام اردو میں" /></Field>
-              <Field label="Category"><select className={inputCls} value={String(form.category)} onChange={(e) => set("category", e.target.value)}>
-                {["Sanitary Ware", "Tiles", "Brass Fittings", "Accessories", "General"].map((c) => <option key={c} value={c}>{c}</option>)}
-              </select></Field>
-              <Field label="Brand"><input className={inputCls} value={String(form.brand)} onChange={(e) => set("brand", e.target.value)} /></Field>
+              <Field label="Category"><SearchSelect value={String(form.categoryId ?? "")} onChange={pickLookup("categoryId", "category", lkOpts("categories"))} options={lkOpts("categories")} placeholder="🔍 کیٹیگری تلاش کریں…" searchPlaceholder="نام لکھیں…" onCreate={(n) => void createLookup("categories", n, "categoryId", "category")} /></Field>
+              <Field label="Brand"><SearchSelect value={String(form.brandId ?? "")} onChange={pickLookup("brandId", "brand", lkOpts("brands"))} options={lkOpts("brands")} placeholder="🔍 برانڈ تلاش کریں…" searchPlaceholder="نام لکھیں…" onCreate={(n) => void createLookup("brands", n, "brandId", "brand")} /></Field>
               <Field label="Model"><input className={inputCls} value={String(form.model)} onChange={(e) => set("model", e.target.value)} /></Field>
-              <Field label="Unit"><select className={inputCls} value={String(form.unit)} onChange={(e) => set("unit", e.target.value)}>
-                {["PCS", "SET", "MTR", "PAIR", "BOX", "KG"].map((u) => <option key={u} value={u}>{u}</option>)}
-              </select></Field>
-              <Field label="Size"><input className={inputCls} value={String(form.size)} onChange={(e) => set("size", e.target.value)} /></Field>
-              <Field label="Color"><input className={inputCls} value={String(form.color)} onChange={(e) => set("color", e.target.value)} /></Field>
-              <Field label="Design"><input className={inputCls} value={String(form.design)} onChange={(e) => set("design", e.target.value)} /></Field>
+              <Field label="Unit"><SearchSelect value={String(form.unitId ?? "")} onChange={pickLookup("unitId", "unit", lkOpts("units"))} options={lkOpts("units")} placeholder="🔍 یونٹ تلاش کریں…" searchPlaceholder="نام لکھیں…" onCreate={(n) => void createLookup("units", n, "unitId", "unit")} /></Field>
+              <Field label="Size"><SearchSelect value={String(form.sizeId ?? "")} onChange={pickLookup("sizeId", "size", lkOpts("sizes"))} options={lkOpts("sizes")} placeholder="🔍 سائز تلاش کریں…" searchPlaceholder="نام لکھیں…" onCreate={(n) => void createLookup("sizes", n, "sizeId", "size")} /></Field>
+              <Field label="Color"><SearchSelect value={String(form.colorId ?? "")} onChange={pickLookup("colorId", "color", lkOpts("colors"))} options={lkOpts("colors")} placeholder="🔍 رنگ تلاش کریں…" searchPlaceholder="نام لکھیں…" onCreate={(n) => void createLookup("colors", n, "colorId", "color")} /></Field>
+              <Field label="Design"><SearchSelect value={String(form.designId ?? "")} onChange={pickLookup("designId", "design", lkOpts("designs"))} options={lkOpts("designs")} placeholder="🔍 ڈیزائن تلاش کریں…" searchPlaceholder="نام لکھیں…" onCreate={(n) => void createLookup("designs", n, "designId", "design")} /></Field>
               <Field label="Origin"><select className={inputCls} value={String(form.origin)} onChange={(e) => set("origin", e.target.value)}>
                 <option value="Local">🇵🇰 Local</option><option value="Imported">✈️ Imported</option>
               </select></Field>

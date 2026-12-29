@@ -36,7 +36,14 @@ const NAV: Array<{ section: string; links: NavLink[] }> = [
   {
     section: "Inventory & Sales", links: [
       { href: "/inventory/items", icon: "📦", label: "Items" },
+      { href: "/inventory/rates", icon: "💹", label: "Rate Revision" },
       { href: "/inventory/warehouses", icon: "🏬", label: "Warehouses" },
+      { href: "/inventory/brands", icon: "🔖", label: "Brands" },
+      { href: "/inventory/categories", icon: "🗂️", label: "Categories" },
+      { href: "/inventory/colors", icon: "🎨", label: "Colors" },
+      { href: "/inventory/units", icon: "🔢", label: "Units" },
+      { href: "/inventory/sizes", icon: "📏", label: "Sizes" },
+      { href: "/inventory/designs", icon: "🧩", label: "Designs" },
       { href: "/inventory/stock", icon: "📋", label: "Stock Ledger" },
       { href: "/inventory/stock-status", icon: "📊", label: "Stock Status" },
       { href: "/inventory/item-ledger", icon: "📦", label: "Item Ledger" },

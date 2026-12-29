@@ -1,6 +1,6 @@
 import { db, type DbExecutor } from "@/db";
-import { documents, documentLines, stockLedger, vouchers, voucherLines, accounts, sequences, auditLog, fbrLogs } from "@/db/schema";
-import { eq, and, sql } from "drizzle-orm";
+import { documents, documentLines, stockLedger, vouchers, voucherLines, accounts, sequences, auditLog, fbrLogs, items, itemRateHistory } from "@/db/schema";
+import { eq, and, desc, sql } from "drizzle-orm";
 import { num, periodOf, docNoFor, DOC_PREFIX, VOUCHER_PREFIX } from "@/lib/utils";
 
 /** Fallback when the sequence table drifts from real data (restore / manual edit):
@@ -236,6 +236,67 @@ export async function audit(
 }
 
 /** Post inventory movements for a document. direction: 'out' reduces stock, 'in' adds stock, 'none' skips. */
+
+/** Append one row to the item rate-change history (sale/cost price audit trail). */
+export async function recordRateChange(
+  executor: DbExecutor,
+  rec: {
+    itemId: number; companyId: number | null; branchId: number | null;
+    field: "sale_price" | "cost_price"; oldRate: number; newRate: number;
+    source: "manual" | "bulk" | "purchase" | "item-edit";
+    sourceDocNo?: string | null; createdBy?: number | null; createdByName?: string | null;
+  },
+) {
+  await executor.insert(itemRateHistory).values({
+    itemId: rec.itemId, companyId: rec.companyId, branchId: rec.branchId,
+    field: rec.field, oldRate: String(round2(rec.oldRate)), newRate: String(round2(rec.newRate)),
+    source: rec.source, sourceDocNo: rec.sourceDocNo || null,
+    createdBy: rec.createdBy ?? null, createdByName: rec.createdByName || null,
+  });
+}
+
+/**
+ * Re-sync item purchase (cost) rates from the LATEST purchase-invoice line
+ * for each affected item. Runs inside the PINV create/edit/cancel/delete
+ * transaction, so the catalog cost price always mirrors the most recent
+ * purchase — and every change lands in the rate history with the source
+ * invoice number. Items with no remaining purchase keep their last rate.
+ */
+export async function syncPurchaseRates(
+  executor: DbExecutor,
+  companyId: number | null,
+  branchId: number | null,
+  itemIds: number[],
+  user: { id: number; username: string },
+) {
+  const unique = [...new Set(itemIds.filter((n) => !!n))];
+  for (const itemId of unique) {
+    const latest = await executor
+      .select({ rate: documentLines.rate, docNo: documents.docNo })
+      .from(documentLines)
+      .innerJoin(documents, eq(documentLines.documentId, documents.id))
+      .where(and(
+        eq(documentLines.itemId, itemId),
+        eq(documents.docType, "PINV"),
+        sql`${documents.status} != 'Cancelled'`,
+        ...(companyId != null ? [eq(documents.companyId, companyId)] : []),
+      ))
+      .orderBy(desc(documents.date), desc(documentLines.id))
+      .limit(1);
+    if (!latest[0]) continue;
+    const newRate = round2(num(latest[0].rate));
+    const cur = await executor.select({ costPrice: items.costPrice }).from(items).where(eq(items.id, itemId)).limit(1);
+    if (!cur[0]) continue;
+    const oldRate = round2(num(cur[0].costPrice));
+    if (Math.abs(oldRate - newRate) < 0.005) continue;
+    await executor.update(items).set({ costPrice: String(newRate), updatedAt: new Date() }).where(eq(items.id, itemId));
+    await recordRateChange(executor, {
+      itemId, companyId, branchId, field: "cost_price", oldRate, newRate,
+      source: "purchase", sourceDocNo: latest[0].docNo, createdBy: user.id, createdByName: user.username,
+    });
+  }
+}
+
 export async function postStock(
   docId: number,
   docType: string,

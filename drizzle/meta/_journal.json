@@ -99,6 +99,13 @@
       "when": 1798367302026,
       "tag": "0013_cities_areas_bilingual",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798563128141,
+      "tag": "0014_item_lookups_rates",
+      "breakpoints": true
     }
   ]
 }

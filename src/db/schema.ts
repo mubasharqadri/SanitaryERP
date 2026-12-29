@@ -279,6 +279,37 @@ export const partySites = pgTable(
   ]
 );
 
+/* ============ Item attribute lookups (Brands / Categories / Colors / Units / Sizes / Designs) ============ */
+/* Company-wide master lists (branchId stays null) so item forms can offer
+   searchable dropdowns populated from these tables instead of free text.
+   Items keep a denormalized text copy alongside the FK for search/reports. */
+function lookupTable(name: string) {
+  return pgTable(
+    name,
+    {
+      id: serial("id").primaryKey(),
+      name: varchar("name", { length: 80 }).notNull(),
+      nameUrdu: varchar("name_urdu", { length: 200 }),
+      active: boolean("active").notNull().default(true),
+      sortOrder: integer("sort_order").notNull().default(0),
+      companyId: integer("company_id").references(() => companies.id, { onDelete: "set null" }),
+      branchId: integer("branch_id").references(() => branches.id, { onDelete: "set null" }),
+      createdAt: timestamp("created_at").notNull().defaultNow(),
+      updatedAt: timestamp("updated_at").notNull().defaultNow(),
+    },
+    (t) => [
+      index(`${name}_company_idx`).on(t.companyId),
+      unique(`${name}_company_name_uq`).on(t.companyId, t.name),
+    ],
+  );
+}
+export const brands = lookupTable("brands");
+export const categories = lookupTable("categories");
+export const colors = lookupTable("colors");
+export const units = lookupTable("units");
+export const sizes = lookupTable("sizes");
+export const designs = lookupTable("designs");
+
 /* ============ Items (product catalog) ============ */
 export const items = pgTable(
   "items",
@@ -295,6 +326,12 @@ export const items = pgTable(
     size: varchar("size", { length: 60 }),
     color: varchar("color", { length: 60 }),
     design: varchar("design", { length: 80 }),
+    brandId: integer("brand_id").references(() => brands.id, { onDelete: "set null" }),
+    categoryId: integer("category_id").references(() => categories.id, { onDelete: "set null" }),
+    colorId: integer("color_id").references(() => colors.id, { onDelete: "set null" }),
+    unitId: integer("unit_id").references(() => units.id, { onDelete: "set null" }),
+    sizeId: integer("size_id").references(() => sizes.id, { onDelete: "set null" }),
+    designId: integer("design_id").references(() => designs.id, { onDelete: "set null" }),
     origin: varchar("origin", { length: 20 }).notNull().default("Local"),
     featured: boolean("featured").notNull().default(false),
     costPrice: numeric("cost_price", { precision: 14, scale: 2 }).notNull().default("0"),
@@ -335,6 +372,31 @@ export const items = pgTable(
 );
 
 /* ============ Sequences for monthly-resetting auto numbers ============ */
+/* ============ Item rate-change history (manual / bulk / purchase-synced) ============ */
+export const itemRateHistory = pgTable(
+  "item_rate_history",
+  {
+    id: serial("id").primaryKey(),
+    itemId: integer("item_id").notNull().references(() => items.id, { onDelete: "cascade" }),
+    companyId: integer("company_id").references(() => companies.id, { onDelete: "set null" }),
+    branchId: integer("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    field: varchar("field", { length: 20 }).notNull(), // sale_price | cost_price
+    oldRate: numeric("old_rate", { precision: 14, scale: 2 }).notNull().default("0"),
+    newRate: numeric("new_rate", { precision: 14, scale: 2 }).notNull().default("0"),
+    source: varchar("source", { length: 20 }).notNull().default("manual"), // manual | bulk | purchase | item-edit
+    sourceDocNo: varchar("source_doc_no", { length: 40 }),
+    createdBy: integer("created_by"),
+    createdByName: varchar("created_by_name", { length: 80 }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("item_rate_history_item_idx").on(t.itemId),
+    index("item_rate_history_company_idx").on(t.companyId),
+    check("item_rate_history_field_chk", sql`${t.field} in ('sale_price', 'cost_price')`),
+    check("item_rate_history_source_chk", sql`${t.source} in ('manual', 'bulk', 'purchase', 'item-edit')`),
+  ],
+);
+
 export const sequences = pgTable(
   "sequences",
   {

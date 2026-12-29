@@ -88,6 +88,10 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const [syncing, setSyncing] = useState<number | null>(null);
   const [h, setH] = useState({ partyId: "", warehouseId: "", salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "", biltyNo: "", biltyDate: "", driverName: "", driverPhone: "" });
   const [lines, setLines] = useState<DocLine[]>([]);
+  // Original per-item quantities when editing (stock was already deducted for them)
+  const [origQty, setOrigQty] = useState<Record<number, number>>({});
+  const { data: sess } = useApi<{ user: { role?: string } | null; permissions?: Record<string, { edit?: boolean }> }>("/api/auth");
+  const canExceedStock = sess?.user?.role === "admin" || !!sess?.permissions?.negative_stock?.edit;
   const { msg, setMsg, toast } = useToast();
   const set = (k: string, v: string | number | boolean) => setH((x) => ({ ...x, [k]: v }));
 
@@ -144,6 +148,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
 
   function resetForm() {
     setEditId(null);
+    setOrigQty({});
     setH({ partyId: "", warehouseId: (whData?.rows[0]?.id ? String(whData.rows[0].id) : ""), salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "", biltyNo: "", biltyDate: "", driverName: "", driverPhone: "" });
     setLines([blankLine()]);
     setShow(true);
@@ -215,6 +220,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
         aitSection: (l as unknown as { aitSection?: string }).aitSection ?? "",
         aitRate: (l as unknown as { aitRate?: string | number }).aitRate ?? "",
       })));
+      { const oq: Record<number, number> = {}; for (const l of res.lines) if (l.itemId) oq[l.itemId] = (oq[l.itemId] ?? 0) + Number(l.qty || 0); setOrigQty(oq); }
       setShow(true);
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Load failed")); }
   }
@@ -425,6 +431,45 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   }));
   // Linked returns only offer items that still have returnable quantity
   const effectiveItemOptions: SearchOption[] = isRet && retRem ? itemOptions.filter((o) => (retRem[Number(o.value)]?.qty ?? 0) > 0) : itemOptions;
+
+  // Live guards (server enforces the same rules on save):
+  //  - sale rate must not drop below the item's purchase (cost) rate
+  //  - SINV/POS quantity must not exceed saleable stock (unless privileged)
+  const isStockOutSale = docType === "SINV" || docType === "POS";
+  const { data: whStockData } = useApi<{ rows: Array<{ id: number; stock: number }> }>(isStockOutSale && h.warehouseId ? `/api/reports?type=stockStatus&warehouseId=${h.warehouseId}` : null);
+  const whStock = useMemo(() => {
+    const m: Record<number, number> = {};
+    for (const r of whStockData?.rows ?? []) m[r.id] = r.stock;
+    return m;
+  }, [whStockData]);
+  const { rateIssues, stockIssues } = useMemo(() => {
+    const rate: Record<number, string> = {};
+    const stock: Record<number, string> = {};
+    const itemById = new Map((itemData?.items ?? []).map((i) => [i.id, i]));
+    if (["QUOT", "SO", "SINV", "POS"].includes(docType)) {
+      lines.forEach((l, idx) => {
+        if (!l.itemId || !(Number(l.qty) > 0)) return;
+        const cost = Number(itemById.get(l.itemId)?.costPrice ?? 0);
+        if (cost <= 0) return;
+        const eff = Number(l.rate) * (1 - (Number(l.discountPct ?? 0)) / 100);
+        if (eff < cost - 0.005) rate[idx] = `خرچ سے کم! Cost Rs ${cost}`;
+      });
+    }
+    if (isStockOutSale) {
+      const want: Record<number, number> = {};
+      for (const l of lines) if (l.itemId && l.itemType !== "services" && Number(l.qty) > 0) want[l.itemId] = (want[l.itemId] ?? 0) + Number(l.qty);
+      for (const [iid, need] of Object.entries(want)) {
+        const id = Number(iid);
+        const base = whStockData ? (whStock[id] ?? 0) : Number(itemById.get(id)?.stock ?? 0);
+        const avail = Math.round((base + (origQty[id] ?? 0)) * 100) / 100;
+        if (need > avail + 0.001) {
+          const m = canExceedStock ? `⚠️ اسٹاک سے زیادہ — دستیاب: ${avail} (آپ کے پاس حق ہے)` : `⛔ اسٹاک میں صرف ${avail} ہے`;
+          lines.forEach((l, idx) => { if (l.itemId === id && !stock[idx]) stock[idx] = m; });
+        }
+      }
+    }
+    return { rateIssues: rate, stockIssues: stock };
+  }, [lines, docType, itemData, whStock, whStockData, origQty, canExceedStock, isStockOutSale]);
   const partyOptions: SearchOption[] = (partyData?.parties ?? []).map((p) => ({
     value: p.id,
     label: `${p.name} [${FILER_BADGE[p.filerStatus] ?? p.filerStatus}${p.salesTaxRegistered ? ", ST-Reg" : ""}]`,
@@ -678,9 +723,11 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                           )}
                           <td className="px-1 py-0.5">
                             <input type="number" min={0} max={isRet && retRem && l.itemId ? retRem[l.itemId]?.qty : undefined} className={cellNumCls} value={l.qty} onChange={(e) => { const v = Number(e.target.value); const rem = isRet && l.itemId ? retRem?.[l.itemId] : undefined; patch({ qty: rem ? Math.min(v, rem.qty) : v }); }} />
+                            {stockIssues[i] && <div className="whitespace-nowrap text-[10px] font-bold text-rose-600">{stockIssues[i]}</div>}
                           </td>
                           <td className="px-1 py-0.5">
                             <input type="number" min={0} step="0.01" className={cellNumCls} value={l.rate} onChange={(e) => patch({ rate: Number(e.target.value) })} />
+                            {rateIssues[i] && <div className="whitespace-nowrap text-[10px] font-bold text-rose-600">{rateIssues[i]}</div>}
                           </td>
                           {!isAdj && (
                             <td className="px-1 py-0.5">
