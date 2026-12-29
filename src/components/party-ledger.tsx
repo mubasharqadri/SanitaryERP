@@ -237,7 +237,7 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
         actions={
           <>
             {isCust ? <Link href="/accounts/customer-receipts"><Btn tone="success" small>+ New Receipt</Btn></Link> : <Link href="/accounts/vendor-payments"><Btn tone="success" small>+ New Payment</Btn></Link>}
-            {data && <><Btn tone="ghost" small onClick={() => window.print()}>🖨 Print</Btn><Btn tone="ghost" small onClick={exportExcel}>⬇️ Excel</Btn></>}
+            {data && <><Btn tone="ghost" small onClick={() => window.print()}>🖨 Print / PDF</Btn><Btn tone="ghost" small onClick={exportExcel}>⬇️ Excel</Btn></>}
           </>
         }
       />
