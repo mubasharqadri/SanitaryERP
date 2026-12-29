@@ -1,6 +1,9 @@
 import { join } from "path";
 
-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+/** Human-readable limit for error messages, e.g. "25 MB". */
+export const MAX_UPLOAD_LABEL = `${MAX_UPLOAD_BYTES / (1024 * 1024)} MB`;
 
 /** Canonical extensions keep user-controlled filenames out of stored paths. */
 export const UPLOAD_EXTENSION_BY_MIME: Readonly<Record<string, string>> = {

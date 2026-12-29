@@ -3,7 +3,7 @@ import { mkdir, writeFile } from "fs/promises";
 import { join } from "path";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/auth";
-import { MAX_UPLOAD_BYTES, UPLOAD_EXTENSION_BY_MIME, uploadDirectory } from "@/lib/uploads";
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL, UPLOAD_EXTENSION_BY_MIME, uploadDirectory } from "@/lib/uploads";
 
 export const dynamic = "force-dynamic";
 
@@ -14,7 +14,7 @@ export async function POST(req: Request) {
   const contentLength = Number(req.headers.get("content-length"));
   // Multipart framing needs some headroom, but this still rejects oversized requests early.
   if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES + 1024 * 1024) {
-    return NextResponse.json({ error: "File exceeds the 10 MB limit" }, { status: 413 });
+    return NextResponse.json({ error: `File exceeds the ${MAX_UPLOAD_LABEL} limit` }, { status: 413 });
   }
 
   try {
@@ -27,7 +27,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Empty files are not allowed" }, { status: 400 });
     }
     if (file.size > MAX_UPLOAD_BYTES) {
-      return NextResponse.json({ error: "File exceeds the 10 MB limit" }, { status: 413 });
+      return NextResponse.json({ error: `File exceeds the ${MAX_UPLOAD_LABEL} limit` }, { status: 413 });
     }
 
     const mime = file.type.toLowerCase().split(";", 1)[0].trim();
@@ -46,7 +46,8 @@ export async function POST(req: Request) {
     await writeFile(filePath, buffer, { flag: "wx" });
 
     return NextResponse.json({ ok: true, url: `/uploads/${uniqueName}`, name: file.name });
-  } catch {
-    return NextResponse.json({ error: "Upload failed" }, { status: 500 });
+  } catch (e) {
+    console.error("upload failed:", e);
+    return NextResponse.json({ error: "Upload failed — please check server storage permissions / disk space, or try a smaller file." }, { status: 500 });
   }
 }
