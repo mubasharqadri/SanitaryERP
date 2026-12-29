@@ -10,6 +10,67 @@ export async function api<T = unknown>(url: string, opts?: RequestInit): Promise
   return data as T;
 }
 
+/**
+ * Downscale oversized images (phone scans/photos, HEIC) before upload so
+ * letterhead artwork, item pictures etc. never hit the server size/type
+ * limits. Small files and non-images pass through untouched; anything
+ * that cannot be decoded in this browser (e.g. HEIC outside Safari) is
+ * sent as-is and the server answers with a clear message.
+ */
+async function prepareImageForUpload(file: File): Promise<File> {
+  const isHeic = /\.(heic|heif)$/i.test(file.name);
+  const isImage = file.type.startsWith("image/") || isHeic;
+  if (!isImage || (file.size <= 2 * 1024 * 1024 && !isHeic)) return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxEdge = 2400;
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) { bitmap.close?.(); return file; }
+    const draw = (whiteBg: boolean) => {
+      ctx.clearRect(0, 0, w, h);
+      if (whiteBg) { ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, w, h); }
+      ctx.drawImage(bitmap, 0, 0, w, h);
+    };
+    const toBlob = (type: string, q?: number) => new Promise<Blob | null>((res) => canvas.toBlob(res, type, q));
+    let blob: Blob | null = null;
+    let ext = "jpg";
+    if (file.type === "image/png") {
+      draw(false);
+      blob = await toBlob("image/png");
+      if (!blob || blob.size >= file.size) { draw(true); blob = await toBlob("image/jpeg", 0.88); ext = "jpg"; }
+      else ext = "png";
+    } else {
+      draw(true);
+      blob = await toBlob("image/jpeg", 0.88); ext = "jpg";
+    }
+    bitmap.close?.();
+    if (!blob || blob.size >= file.size) return file;
+    const base = file.name.replace(/\.[^.]+$/, "");
+    return new File([blob], `${base}.${ext}`, { type: blob.type || "image/jpeg" });
+  } catch {
+    return file;
+  }
+}
+
+/** Upload one file (compressing oversized images first); resolves to its stored URL. */
+export async function uploadFile(file: File): Promise<string> {
+  const prepared = await prepareImageForUpload(file);
+  const fd = new FormData();
+  fd.append("file", prepared);
+  const res = await fetch("/api/upload", { method: "POST", body: fd });
+  const text = await res.text();
+  let data: { url?: string; error?: string } = {};
+  try { data = JSON.parse(text); } catch { /* non-JSON body (e.g. proxy error page) */ }
+  if (!res.ok) throw new Error(data.error || `Upload failed (HTTP ${res.status}) — ${prepared.name}`);
+  if (!data.url) throw new Error("Upload failed — server returned no file URL");
+  return data.url;
+}
+
 type ApiRequest = { url: string; version: number };
 
 export function useApi<T>(url: string | null) {
@@ -596,12 +657,7 @@ export function MultiFileUploader({
       const urls: string[] = [];
       for (let i = 0; i < files.length; i++) {
         setProgress(`${i + 1}/${files.length}`);
-        const fd = new FormData();
-        fd.append("file", files[i]);
-        const res = await fetch("/api/upload", { method: "POST", body: fd });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Upload failed");
-        urls.push(data.url);
+        urls.push(await uploadFile(files[i]));
       }
       onChange([...list, ...urls].join(","));
     } catch (err) {
@@ -819,12 +875,7 @@ export function MultiImageUploader({
     try {
       const urls: string[] = [];
       for (const f of files) {
-        const fd = new FormData();
-        fd.append("file", f);
-        const res = await fetch("/api/upload", { method: "POST", body: fd });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Upload failed");
-        urls.push(data.url);
+        urls.push(await uploadFile(f));
       }
       onChange([...list, ...urls].join(","));
     } catch (err) {
@@ -910,13 +961,8 @@ export function FileUploader({
     if (!file) return;
     setUploading(true);
     try {
-      const fd = new FormData();
-      file.name;
-      fd.append("file", file);
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Upload failed");
-      const updated = [...filesList, data.url].join(",");
+      const uploadedUrl = await uploadFile(file);
+      const updated = [...filesList, uploadedUrl].join(",");
       onChange(updated);
     } catch (err) {
       alert(err instanceof Error ? err.message : "Upload failed");
@@ -979,12 +1025,7 @@ export function PicUploader({
     if (!file) return;
     setUploading(true);
     try {
-      const fd = new FormData();
-      fd.append("file", file);
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Upload failed");
-      onChange(data.url);
+      onChange(await uploadFile(file));
     } catch (err) {
       alert(err instanceof Error ? err.message : "Upload failed");
     } finally {
@@ -1006,7 +1047,7 @@ export function PicUploader({
         <span className="block text-xs font-medium text-slate-600 mb-1">{label}</span>
         <label className="cursor-pointer rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-3 py-1.5 transition inline-block">
           {uploading ? "Uploading…" : "📷 Upload Photo"}
-          <input type="file" accept="image/*" className="hidden" onChange={handleFileChange} disabled={uploading} />
+          <input type="file" accept="image/*,.heic,.heif" className="hidden" onChange={handleFileChange} disabled={uploading} />
         </label>
         {value && (
           <button type="button" className="text-xs text-rose-500 hover:underline block mt-1" onClick={() => onChange("")}>
