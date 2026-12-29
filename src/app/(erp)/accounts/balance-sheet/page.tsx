@@ -3,11 +3,12 @@ import { useState } from "react";
 import { useApi, PageHead, money, Btn, LetterheadPrintWrapper } from "@/components/erp";
 import { PeriodBar, LedgerModal, usePeriod } from "../trial/page";
 
-type Acc = { id: number; code: string; name: string; type: string; periodDr: number; periodCr: number; prevYearDebit: string; prevYearCredit: string };
+type Acc = { id: number; code: string; name: string; type: string; periodDr: number; periodCr: number; balance: number; prevYearDebit: string; prevYearCredit: string };
 
 export default function BSPage() {
   const { from, to, setFrom, setTo } = usePeriod();
   const [showPrev, setShowPrev] = useState(true);
+  const [showZero, setShowZero] = useState(true);
   const [mode, setMode] = useState<"branch" | "consolidated" | "comparative">("branch");
   const { data, loading, reload } = useApi<{ accounts: Acc[]; branches?: Array<{ id: number; name: string }>; byBranch?: Record<number, Record<number, { dr: number; cr: number }>> }>(`/api/accounts?from=${from}&to=${to}&mode=${mode}`);
   const branches = data?.branches ?? [];
@@ -19,9 +20,10 @@ export default function BSPage() {
   const [ledgerAcc, setLedgerAcc] = useState<number | null>(null);
 
   const acc = data?.accounts ?? [];
-  const assets = acc.filter((a) => a.type === "Asset");
-  const liab = acc.filter((a) => a.type === "Liability");
-  const equity = acc.filter((a) => a.type === "Equity");
+  const isZeroBS = (a: Acc) => Math.abs(a.balance ?? 0) < 0.005 && (!showPrev || Math.abs(Number(a.prevYearDebit) - Number(a.prevYearCredit)) < 0.005);
+  const assets = acc.filter((a) => a.type === "Asset" && (showZero || !isZeroBS(a)));
+  const liab = acc.filter((a) => a.type === "Liability" && (showZero || !isZeroBS(a)));
+  const equity = acc.filter((a) => a.type === "Equity" && (showZero || !isZeroBS(a)));
   const income = acc.filter((a) => a.type === "Income");
   const expense = acc.filter((a) => a.type === "Expense");
 
@@ -65,7 +67,11 @@ export default function BSPage() {
       <PageHead title="🏦 Balance Sheet" sub="Period statement with account-level ledger drill-down"
         actions={<><Btn tone="ghost" onClick={excel}>📊 Excel</Btn><Btn tone="ghost" onClick={() => window.print()}>🖨️ A4 / PDF</Btn></>} />
 
-      <PeriodBar from={from} to={to} setFrom={setFrom} setTo={setTo} showPrev={showPrev} setShowPrev={setShowPrev} onApply={reload} />
+      <PeriodBar from={from} to={to} setFrom={setFrom} setTo={setTo} showPrev={showPrev} setShowPrev={setShowPrev} onApply={reload}
+        extra={<label className="flex items-center gap-1.5 pb-2 text-[11px] font-semibold text-slate-600">
+          <input type="checkbox" checked={showZero} onChange={(e) => setShowZero(e.target.checked)} className="h-4 w-4" />
+          0 بیلنس اکاؤنٹس دکھائیں (Show zero-balance accounts)
+        </label>} />
       <div className="no-print mb-3 flex items-center gap-1">
         <span className="mr-1 text-[11px] font-semibold text-slate-500">برانچ موڈ:</span>
         {([["branch", "🏢 Branch"], ["consolidated", "🌐 Consolidated"], ["comparative", "📊 Comparative"]] as const).map(([k, label]) => (

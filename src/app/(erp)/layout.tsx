@@ -69,6 +69,9 @@ const NAV: Array<{ section: string; links: NavLink[] }> = [
       { href: "/accounts/general-ledger", icon: "📒", label: "General Ledger" },
       { href: "/accounts/profit-loss", icon: "📈", label: "Profit & Loss" },
       { href: "/accounts/balance-sheet", icon: "🏦", label: "Balance Sheet" },
+      { href: "/accounts/cash-flow", icon: "🌊", label: "Cash Flow Statement" },
+      { href: "/accounts/changes-in-position", icon: "🔁", label: "Changes in Financial Position" },
+      { href: "/accounts/notes", icon: "📓", label: "Notes to the Accounts" },
     ],
   },
   {

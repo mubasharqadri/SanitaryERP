@@ -108,6 +108,8 @@ export default function TrialPage() {
   const router = useRouter();
   const { from, to, setFrom, setTo } = usePeriod();
   const [showPrev, setShowPrev] = useState(true);
+  const [showZero, setShowZero] = useState(false);
+  const [viewMode, setViewMode] = useState<"detailed" | "closingNet" | "closingDrCr">("detailed");
   const [mode, setMode] = useState<"branch" | "consolidated" | "comparative">("branch");
   const [accQ, setAccQ] = useState("");
   const [partySel, setPartySel] = useState("");
@@ -132,7 +134,8 @@ export default function TrialPage() {
   const bTotal = (bid: number) => rows.reduce((a, r) => a + bBal(r.id, bid), 0);
   const modeLabel = mode === "consolidated" ? "Consolidated (All Branches)" : mode === "comparative" ? "Comparative (Branch-wise)" : "Branch";
 
-  const rows = (data?.accounts ?? []).filter((a) => a.periodDr || a.periodCr || Number(a.openingDebit) || Number(a.openingCredit) || (showPrev && (Number(a.prevYearDebit) || Number(a.prevYearCredit))))
+  const view = comparative ? "detailed" : viewMode;
+  const rows = (data?.accounts ?? []).filter((a) => showZero || a.periodDr || a.periodCr || Number(a.openingDebit) || Number(a.openingCredit) || (showPrev && (Number(a.prevYearDebit) || Number(a.prevYearCredit))))
     .filter((a) => !accQ || `${a.code} ${a.name} ${a.type}`.toLowerCase().includes(accQ.trim().toLowerCase()));
   const tOp = rows.reduce((a, r) => a + (Number(r.openingDebit) - Number(r.openingCredit)), 0);
   const tDr = rows.reduce((a, r) => a + r.periodDr, 0);
@@ -140,6 +143,9 @@ export default function TrialPage() {
   const tBal = rows.reduce((a, r) => a + (Number(r.openingDebit) - Number(r.openingCredit) + r.periodDr - r.periodCr), 0);
   const pDr = rows.reduce((a, r) => a + Number(r.prevYearDebit), 0);
   const pCr = rows.reduce((a, r) => a + Number(r.prevYearCredit), 0);
+  const balOf = (a: Acc) => Number(a.openingDebit) - Number(a.openingCredit) + a.periodDr - a.periodCr;
+  const closeDrTotal = rows.reduce((x, a) => x + Math.max(balOf(a), 0), 0);
+  const closeCrTotal = rows.reduce((x, a) => x + Math.max(-balOf(a), 0), 0);
 
   function excel() {
     const el = document.getElementById("trial-inner");
@@ -167,6 +173,19 @@ export default function TrialPage() {
             ))}
           </div>
         </div>
+        <div>
+          <span className="mb-1 block text-[11px] font-semibold text-slate-500">ڈسپلے / Display</span>
+          <div className={`flex gap-1 ${comparative ? "opacity-40 pointer-events-none" : ""}`}>
+            {([["detailed", "تفصیلی Detailed"], ["closingNet", "Closing (Net)"], ["closingDrCr", "Closing Dr/Cr"]] as const).map(([k, label]) => (
+              <button key={k} type="button" onClick={() => setViewMode(k)} className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-bold ${viewMode === k ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-300 bg-white text-slate-600 hover:bg-slate-50"}`}>{label}</button>
+            ))}
+          </div>
+          {comparative && <div className="mt-1 text-[10px] text-slate-400">Comparative میں برانچ کالمز کے لیے تفصیلی ویو فعال ہے</div>}
+        </div>
+        <label className="flex items-center gap-1.5 pb-2 text-[11px] font-semibold text-slate-600">
+          <input type="checkbox" checked={showZero} onChange={(e) => setShowZero(e.target.checked)} className="h-4 w-4" />
+          0 بیلنس اکاؤنٹس بھی دکھائیں<br />(Show zero-balance accounts)
+        </label>
         <div className="min-w-[220px] flex-1">
           <span className="mb-1 block text-[11px] font-semibold text-slate-500">اکاؤنٹ سرچ / Account Search</span>
           <SearchInput value={accQ} onChange={setAccQ} placeholder="Code / نام / قسم لکھیں…" />
@@ -184,6 +203,7 @@ export default function TrialPage() {
         <div className="print-area">
           <LetterheadPrintWrapper title={`Trial Balance — ${modeLabel} (${from} to ${to})`} layout="A4">
             <div id="trial-inner">
+              {view === "detailed" ? (
               <Table head={["Code", "Account", "Type", "Opening", "Period Dr", "Period Cr", "Balance", ...(comparative ? branches.map((b) => b.name) : []), ...(showPrev ? ["Prev Dr", "Prev Cr"] : []), ""]}>
                 {rows.map((a) => {
                   const op = Number(a.openingDebit) - Number(a.openingCredit);
@@ -221,8 +241,55 @@ export default function TrialPage() {
                   <td className="no-print" />
                 </tr>
               </Table>
-              <div className={`mt-3 rounded-xl p-2.5 text-center text-xs font-bold ${Math.abs(tDr - tCr) < 0.1 ? "bg-emerald-50 text-emerald-800" : "bg-rose-50 text-rose-800"}`}>
-                {Math.abs(tDr - tCr) < 0.1 ? `✓ Balanced — Dr ${money(tDr)} = Cr ${money(tCr)}` : `✗ Out of balance by ${money(Math.abs(tDr - tCr))}`}
+              ) : view === "closingNet" ? (
+              <Table head={["Code", "Account", "Type", "Closing Balance", ""]}>
+                {rows.map((a) => {
+                  const bal = balOf(a);
+                  return (
+                    <tr key={a.id} className="text-[12px]">
+                      <td className="px-2 py-1.5 font-mono text-[11px]">{a.code}</td>
+                      <td className="px-2 py-1.5">{a.name}</td>
+                      <td className="px-2 py-1.5 text-xs text-slate-500">{a.type}</td>
+                      <td className="px-2 py-1.5 text-right font-bold">{bal === 0 ? "—" : `${money(Math.abs(bal))} ${bal > 0 ? "Dr" : "Cr"}`}</td>
+                      <td className="no-print"><button className="text-xs font-bold text-indigo-600 hover:underline" onClick={() => setLedgerAcc(a.id)}>Ledger</button></td>
+                    </tr>
+                  );
+                })}
+                <tr className="border-t-2 border-slate-900 bg-slate-100 text-[12px] font-extrabold">
+                  <td className="px-2 py-2 uppercase" colSpan={3}>Total (Net)</td>
+                  <td className="px-2 py-2 text-right">{money(tBal)}</td>
+                  <td className="no-print" />
+                </tr>
+              </Table>
+              ) : (
+              <Table head={["Code", "Account", "Type", "Closing Dr", "Closing Cr", ""]}>
+                {rows.map((a) => {
+                  const bal = balOf(a);
+                  return (
+                    <tr key={a.id} className="text-[12px]">
+                      <td className="px-2 py-1.5 font-mono text-[11px]">{a.code}</td>
+                      <td className="px-2 py-1.5">{a.name}</td>
+                      <td className="px-2 py-1.5 text-xs text-slate-500">{a.type}</td>
+                      <td className="px-2 py-1.5 text-right">{bal > 0 ? money(bal) : "—"}</td>
+                      <td className="px-2 py-1.5 text-right">{bal < 0 ? money(-bal) : "—"}</td>
+                      <td className="no-print"><button className="text-xs font-bold text-indigo-600 hover:underline" onClick={() => setLedgerAcc(a.id)}>Ledger</button></td>
+                    </tr>
+                  );
+                })}
+                <tr className="border-t-2 border-slate-900 bg-slate-100 text-[12px] font-extrabold">
+                  <td className="px-2 py-2 uppercase" colSpan={3}>Total</td>
+                  <td className="px-2 py-2 text-right">{money(closeDrTotal)}</td>
+                  <td className="px-2 py-2 text-right">{money(closeCrTotal)}</td>
+                  <td className="no-print" />
+                </tr>
+              </Table>
+              )}
+              <div className={`mt-3 rounded-xl p-2.5 text-center text-xs font-bold ${(view === "detailed" ? Math.abs(tDr - tCr) < 0.1 : view === "closingDrCr" ? Math.abs(closeDrTotal - closeCrTotal) < 0.1 : Math.abs(tBal) < 0.1) ? "bg-emerald-50 text-emerald-800" : "bg-rose-50 text-rose-800"}`}>
+                {view === "closingNet"
+                  ? (Math.abs(tBal) < 0.1 ? "✓ Balanced — Net closing balance is zero" : `✗ Out of balance by ${money(Math.abs(tBal))}`)
+                  : view === "closingDrCr"
+                    ? (Math.abs(closeDrTotal - closeCrTotal) < 0.1 ? `✓ Balanced — Closing Dr ${money(closeDrTotal)} = Cr ${money(closeCrTotal)}` : `✗ Out of balance by ${money(Math.abs(closeDrTotal - closeCrTotal))}`)
+                    : (Math.abs(tDr - tCr) < 0.1 ? `✓ Balanced — Dr ${money(tDr)} = Cr ${money(tCr)}` : `✗ Out of balance by ${money(Math.abs(tDr - tCr))}`)}
               </div>
             </div>
           </LetterheadPrintWrapper>

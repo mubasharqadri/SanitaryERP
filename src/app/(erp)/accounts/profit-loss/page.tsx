@@ -8,6 +8,7 @@ type Acc = { id: number; code: string; name: string; type: string; periodDr: num
 export default function PLPage() {
   const { from, to, setFrom, setTo } = usePeriod();
   const [showPrev, setShowPrev] = useState(true);
+  const [showZero, setShowZero] = useState(true);
   const [mode, setMode] = useState<"branch" | "consolidated" | "comparative">("branch");
   const { data, loading, reload } = useApi<{ accounts: Acc[]; branches?: Array<{ id: number; name: string }>; byBranch?: Record<number, Record<number, { dr: number; cr: number }>> }>(`/api/accounts?from=${from}&to=${to}&mode=${mode}`);
   const branches = data?.branches ?? [];
@@ -19,8 +20,9 @@ export default function PLPage() {
   const [ledgerAcc, setLedgerAcc] = useState<number | null>(null);
 
   const acc = data?.accounts ?? [];
-  const income = acc.filter((a) => a.type === "Income");
-  const expense = acc.filter((a) => a.type === "Expense");
+  const isZeroPL = (a: Acc) => Math.abs(a.periodDr - a.periodCr) < 0.005 && (!showPrev || Math.abs(Number(a.prevYearDebit) - Number(a.prevYearCredit)) < 0.005);
+  const income = acc.filter((a) => a.type === "Income" && (showZero || !isZeroPL(a)));
+  const expense = acc.filter((a) => a.type === "Expense" && (showZero || !isZeroPL(a)));
   const tInc = income.reduce((a, r) => a + (r.periodCr - r.periodDr), 0);
   const pInc = income.reduce((a, r) => a + (Number(r.prevYearCredit) - Number(r.prevYearDebit)), 0);
   const tExp = expense.reduce((a, r) => a + (r.periodDr - r.periodCr), 0);
@@ -57,7 +59,11 @@ export default function PLPage() {
       <PageHead title="📈 Profit & Loss" sub="Period statement with account-level ledger drill-down"
         actions={<><Btn tone="ghost" onClick={excel}>📊 Excel</Btn><Btn tone="ghost" onClick={() => window.print()}>🖨️ A4 / PDF</Btn></>} />
 
-      <PeriodBar from={from} to={to} setFrom={setFrom} setTo={setTo} showPrev={showPrev} setShowPrev={setShowPrev} onApply={reload} />
+      <PeriodBar from={from} to={to} setFrom={setFrom} setTo={setTo} showPrev={showPrev} setShowPrev={setShowPrev} onApply={reload}
+        extra={<label className="flex items-center gap-1.5 pb-2 text-[11px] font-semibold text-slate-600">
+          <input type="checkbox" checked={showZero} onChange={(e) => setShowZero(e.target.checked)} className="h-4 w-4" />
+          0 بیلنس اکاؤنٹس دکھائیں (Show zero-balance accounts)
+        </label>} />
       <div className="no-print mb-3 flex items-center gap-1">
         <span className="mr-1 text-[11px] font-semibold text-slate-500">برانچ موڈ:</span>
         {([["branch", "🏢 Branch"], ["consolidated", "🌐 Consolidated"], ["comparative", "📊 Comparative"]] as const).map(([k, label]) => (

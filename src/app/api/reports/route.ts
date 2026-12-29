@@ -6,10 +6,40 @@ import { getSessionUser } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
 import { stockMap } from "@/app/api/items/route";
+import { finBucket, isDepreciationAccount, stmtAmount, type FinAccount, type FinBucket } from "@/lib/financials";
 import { countsTowardSettlement, settlementEffect, settlementAmount, voucherFlow } from "@/lib/posting";
 import { scopedWhere, type ScopedUser } from "@/lib/scope";
 
 export const dynamic = "force-dynamic";
+
+
+/** Accounts with opening/period/closing balances for statement reports
+ *  (Cash Flow, Funds Flow, Notes). Mirrors /api/accounts scoping:
+ *  mode=branch (session) or mode=consolidated (whole company). */
+async function loadFinAccounts(su: ScopedUser, from: string, to: string, mode: string): Promise<FinAccount[]> {
+  const masterScope = scopedWhere(su, accounts.companyId, accounts.branchId, { allowCompanyWide: true });
+  const vScope = scopedWhere(su, vouchers.companyId, vouchers.branchId, { branchOperational: true });
+  const conds = [eq(vouchers.status, "Posted")];
+  if (mode === "consolidated" || mode === "comparative") { if (su.companyId != null) conds.push(eq(vouchers.companyId, su.companyId)); }
+  else if (vScope) conds.push(vScope);
+  conds.push(gte(vouchers.date, from), lte(vouchers.date, to));
+  const rows = await db.select().from(accounts).where(masterScope);
+  const sums = await db.select({
+    accountId: voucherLines.accountId,
+    dr: sql<string>`coalesce(sum(${voucherLines.debit}),0)`,
+    cr: sql<string>`coalesce(sum(${voucherLines.credit}),0)`,
+  }).from(voucherLines).innerJoin(vouchers, eq(voucherLines.voucherId, vouchers.id)).where(and(...conds)).groupBy(voucherLines.accountId);
+  const smap = new Map(sums.map((x) => [x.accountId, { dr: num(x.dr), cr: num(x.cr) }]));
+  return rows.map((a) => {
+    const m = smap.get(a.id) ?? { dr: 0, cr: 0 };
+    const openingBalance = num(a.openingDebit) - num(a.openingCredit);
+    return { id: a.id, code: a.code, name: a.name, type: a.type, openingBalance, periodDr: m.dr, periodCr: m.cr, balance: openingBalance + m.dr - m.cr };
+  });
+}
+
+function finMoney(n: number) {
+  return Math.round(n * 100) / 100 === 0 ? "—" : (Math.round(n * 100) / 100).toLocaleString("en-US", { maximumFractionDigits: 2 });
+}
 
 export async function GET(req: Request) {
   const user = await getSessionUser();
@@ -26,6 +56,142 @@ export async function GET(req: Request) {
   const itemScope = scopedWhere(su, items.companyId, items.branchId, { allowCompanyWide: true });
   const stockScope = scopedWhere(su, stockLedger.companyId, stockLedger.branchId, { branchOperational: true });
   const accountScope = scopedWhere(su, accounts.companyId, accounts.branchId, { allowCompanyWide: true });
+
+
+  /* ---------- Cash Flow Statement (indirect method), Funds Flow
+     (Statement of Changes in Financial Position) and Notes to the
+     Accounts — all built on one exhaustive account classification. ---------- */
+  if (type === "cashFlow" || type === "fundsFlow" || type === "accountNotes") {
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const mode = url.searchParams.get("mode") ?? "branch";
+    const accs = await loadFinAccounts(su, from, to, mode);
+    const buckets = new Map<FinBucket, FinAccount[]>();
+    for (const a of accs) {
+      const b = finBucket(a);
+      const arr = buckets.get(b) ?? [];
+      arr.push(a);
+      buckets.set(b, arr);
+    }
+    const inB = (b: FinBucket) => buckets.get(b) ?? [];
+    const openAmt = (b: FinBucket) => r2(inB(b).reduce((x, a) => x + stmtAmount(a, "opening"), 0));
+    const closeAmt = (b: FinBucket) => r2(inB(b).reduce((x, a) => x + stmtAmount(a, "closing"), 0));
+    const delta = (b: FinBucket) => r2(closeAmt(b) - openAmt(b));
+    const totalIncome = r2(inB("income").reduce((x, a) => x + (a.periodCr - a.periodDr), 0));
+    const totalExpense = r2(inB("expense").reduce((x, a) => x + (a.periodDr - a.periodCr), 0));
+    const netProfit = r2(totalIncome - totalExpense);
+    const depreciation = r2(accs.filter(isDepreciationAccount).reduce((x, a) => x + (a.periodDr - a.periodCr), 0));
+    const openingCash = openAmt("cash");
+    const closingCash = closeAmt("cash");
+    const dRecv = delta("receivable"), dInv = delta("inventory"), dOtherCA = delta("otherCA");
+    const dPay = delta("payable"), dOtherCL = delta("otherCL");
+    const dFixed = delta("fixed"), dLoans = delta("loan"), dEquity = delta("equity");
+    const capexNet = r2(dFixed + depreciation); // >0 purchases (net of depreciation), <0 disposals
+
+    if (type === "cashFlow") {
+      const operating = r2(netProfit + depreciation - dRecv - dInv - dOtherCA + dPay + dOtherCL);
+      const investing = r2(-capexNet);
+      const financing = r2(dLoans + dEquity);
+      const netChange = r2(operating + investing + financing);
+      const checkDiff = r2(openingCash + netChange - closingCash);
+      return NextResponse.json({
+        from, to, mode, openingCash, closingCash, netProfit, depreciation,
+        sections: [
+          { title: "A. Cash flows from Operating Activities", total: operating, rows: [
+            { label: "Net profit / (loss) for the period", amount: netProfit },
+            { label: "Adjustments for: Depreciation & amortisation", amount: depreciation },
+            { label: "(Increase) / decrease in trade receivables", amount: r2(-dRecv) },
+            { label: "(Increase) / decrease in inventories", amount: r2(-dInv) },
+            { label: "(Increase) / decrease in other current assets", amount: r2(-dOtherCA) },
+            { label: "Increase / (decrease) in trade payables", amount: dPay },
+            { label: "Increase / (decrease) in other current liabilities", amount: dOtherCL },
+          ] },
+          { title: "B. Cash flows from Investing Activities", total: investing, rows: [
+            { label: capexNet >= 0 ? "Purchase of property, plant & equipment" : "Proceeds from disposal of fixed assets", amount: investing },
+          ] },
+          { title: "C. Cash flows from Financing Activities", total: financing, rows: [
+            { label: "Capital introduced / (withdrawn)", amount: dEquity },
+            { label: "Loans raised / (repaid) — net", amount: dLoans },
+          ] },
+        ],
+        netChange, checkDiff, balanced: Math.abs(checkDiff) < 0.5,
+      });
+    }
+
+    if (type === "fundsFlow") {
+      const wcOpen = r2(openAmt("cash") + openAmt("receivable") + openAmt("inventory") + openAmt("otherCA") - openAmt("payable") - openAmt("otherCL"));
+      const wcClose = r2(closeAmt("cash") + closeAmt("receivable") + closeAmt("inventory") + closeAmt("otherCA") - closeAmt("payable") - closeAmt("otherCL"));
+      const fundsOps = r2(netProfit + depreciation);
+      const provided: Array<{ label: string; amount: number }> = [
+        { label: "Funds from operations (net profit + depreciation)", amount: fundsOps },
+      ];
+      if (dEquity > 0) provided.push({ label: "Capital introduced", amount: dEquity });
+      if (dLoans > 0) provided.push({ label: "Long-term borrowings raised", amount: dLoans });
+      if (capexNet < 0) provided.push({ label: "Sale of fixed assets (net proceeds)", amount: r2(-capexNet) });
+      const applied: Array<{ label: string; amount: number }> = [];
+      if (capexNet > 0) applied.push({ label: "Purchase of fixed assets", amount: capexNet });
+      if (dLoans < 0) applied.push({ label: "Repayment of long-term borrowings", amount: r2(-dLoans) });
+      if (dEquity < 0) applied.push({ label: "Capital withdrawn", amount: r2(-dEquity) });
+      const totalProvided = r2(provided.reduce((x, r) => x + r.amount, 0));
+      const totalApplied = r2(applied.reduce((x, r) => x + r.amount, 0));
+      const netChangeWC = r2(totalProvided - totalApplied);
+      return NextResponse.json({
+        from, to, mode, wcOpening: wcOpen, wcClosing: wcClose, netProfit, depreciation, fundsFromOps: fundsOps,
+        currentAssetsOpen: r2(openAmt("cash") + openAmt("receivable") + openAmt("inventory") + openAmt("otherCA")),
+        currentAssetsClose: r2(closeAmt("cash") + closeAmt("receivable") + closeAmt("inventory") + closeAmt("otherCA")),
+        currentLiabOpen: r2(openAmt("payable") + openAmt("otherCL")),
+        currentLiabClose: r2(closeAmt("payable") + closeAmt("otherCL")),
+        provided, applied, totalProvided, totalApplied, netChangeWC,
+        checkDiff: r2(wcOpen + netChangeWC - wcClose), balanced: Math.abs(r2(wcOpen + netChangeWC - wcClose)) < 0.5,
+      });
+    }
+
+    // ----- Notes to the Accounts -----
+    const tbl = (list: FinAccount[], amt: (a: FinAccount) => number) => ({
+      head: ["Code", "Account", "Amount (Rs)"],
+      rows: list.filter((a) => amt(a) !== 0).map((a) => [a.code, a.name, finMoney(amt(a))]),
+      total: ["", "Total", finMoney(r2(list.reduce((x, a) => x + amt(a), 0)))],
+    });
+    const taxAccts = accs.filter((a) => a.type === "Liability" && /tax|withholding/.test(a.name.toLowerCase()));
+    const notes = [
+      { no: 1, title: "Reporting Period & Basis of Preparation",
+        text: `These financial statements have been prepared under the historical cost convention and on the accrual basis of accounting, in accordance with the approved accounting standards as applicable in Pakistan. Figures are stated in Pakistani Rupees (Rs). The reporting period covered by these statements is ${from} to ${to}. Transactions in foreign currencies, if any, are translated at the rates prevailing on the transaction dates.` },
+      { no: 2, title: "Cash and Bank Balances",
+        text: "Cash and cash equivalents comprise cash in hand and balances with banks that are available on demand.",
+        table: tbl(inB("cash"), (a) => a.balance) },
+      { no: 3, title: "Trade Receivables",
+        text: "Amounts receivable from customers in the ordinary course of business, stated at closing balances from the ledger.",
+        table: tbl(inB("receivable"), (a) => a.balance) },
+      { no: 4, title: "Inventories",
+        text: "Stock-in-trade is valued at cost (purchase price) or net realisable value, whichever is lower, consistent with prior periods.",
+        table: tbl(inB("inventory"), (a) => a.balance) },
+      { no: 5, title: "Property, Plant & Equipment",
+        text: `Fixed assets are stated at cost less accumulated depreciation. Depreciation is charged on the reducing-balance / straight-line basis at rates appropriate to each asset class. Depreciation charged to profit for the period amounts to Rs ${finMoney(depreciation)}.`,
+        table: tbl(inB("fixed"), (a) => a.balance) },
+      { no: 6, title: "Trade and Other Payables",
+        text: "Creditors and accrued liabilities arising in the ordinary course of business.",
+        table: tbl([...inB("payable"), ...inB("otherCL")], (a) => -a.balance) },
+      { no: 7, title: "Borrowings",
+        text: "Loans and financing facilities arranged with banks / financial institutions, stated at closing balances.",
+        table: tbl(inB("loan"), (a) => -a.balance) },
+      { no: 8, title: "Capital and Reserves",
+        text: `Capital introduced / (withdrawn) during the period: Rs ${finMoney(dEquity)}. Retained earnings represent the accumulated profit for the period, computed in Note 9.`,
+        table: tbl(inB("equity"), (a) => -a.balance) },
+      { no: 9, title: "Revenue, Expenses and Profit for the Period",
+        table: { head: ["Particulars", "Amount (Rs)"], rows: [
+          ["Revenue / income for the period", finMoney(totalIncome)],
+          ["Expenses for the period", `(${finMoney(totalExpense)})`],
+          ["Net profit / (loss) for the period", finMoney(netProfit)],
+        ] } },
+      { no: 10, title: "Taxation",
+        text: taxAccts.length
+          ? "Tax-related payable balances per the ledger at the period end are as follows. Sales tax, advance tax and withholding obligations are discharged through the normal assessment/return process."
+          : "No specific tax payable accounts were identified in the chart of accounts for this period. Tax obligations, where applicable, are recognised through the relevant payable accounts and settled under the Income Tax Ordinance, 2001 and the Sales Tax Act, 1990.",
+        ...(taxAccts.length ? { table: tbl(taxAccts, (a) => -a.balance) } : {}) },
+      { no: 11, title: "General",
+        text: "Previous period figures have been re-arranged, wherever necessary, for comparative presentation. Amounts are rounded to the nearest rupee; minor casting differences may arise from rounding. This system-generated statement should be read together with the Trial Balance, Balance Sheet and Profit & Loss Statement for the same period." },
+    ];
+    return NextResponse.json({ from, to, mode, netProfit, totalIncome, totalExpense, openingCash, closingCash, notes });
+  }
 
   /* ---------- Party Ledger with drill-down (customer / vendor) ----------
      Chronological statement with running balance. Each invoice row carries its
