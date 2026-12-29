@@ -2,10 +2,10 @@ import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { documents, documentLines, items, parties, stockLedger, vouchers, voucherLines } from "@/db/schema";
 import { eq, and, desc, inArray, sql } from "drizzle-orm";
-import { getSessionUser } from "@/lib/auth";
+import { getSessionUser, can } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
-import { nextDocNo, computeTotals, postStock, postFinancialVoucher, deleteDocumentCascade, audit, round2 } from "@/lib/posting";
+import { nextDocNo, computeTotals, postStock, postFinancialVoucher, deleteDocumentCascade, audit, round2, syncPurchaseRates } from "@/lib/posting";
 import { getTaxSettings, aitRateFor, computeInvoiceTax, validateNTN, validateSTRN, type AitSection, type FilerStatus } from "@/lib/tax";
 import { getFbrSettings } from "@/lib/fbr";
 import { syncDocument } from "@/app/api/fbr/route";
@@ -87,6 +87,98 @@ async function validateReturnCaps(docType: string, linkedInvoiceId: number | nul
     if (!rem) return "ایک item جو اس invoice پر نہیں ہے یا مکمل return ہو چکا ہے — return نہیں بن سکتا۔";
     if (need.qty > rem.qty + 0.001) return `Return qty زیادہ ہے: ${rem.description ?? ("Item #" + iid)} — بقایا returnable qty ${rem.qty} ہے، آپ نے ${need.qty} درج کی۔`;
     if (need.amount > rem.amount + 0.01) return `Return amount زیادہ ہے: ${rem.description ?? ("Item #" + iid)} — بقایا returnable amount Rs ${rem.amount} ہے، آپ نے Rs ${need.amount} درج کیا۔`;
+  }
+  return null;
+}
+
+
+const SALE_RATE_DOCS = ["QUOT", "SO", "SINV", "POS"];
+const STOCK_OUT_SALES = ["SINV", "POS"];
+
+type SaleLineLike = { itemId?: number | null; qty: number; rate: number; amount?: number; itemType?: string };
+
+/** Saleable stock per item (optionally in one warehouse): ledger movements
+ *  (damaged/broken returns excluded, mirroring stockMap) plus opening stock
+ *  attributed to the item's home warehouse. */
+async function availableStockByItem(itemIds: number[], warehouseId: number | null, companyId: number | null) {
+  const map = new Map<number, number>();
+  if (!itemIds.length) return map;
+  const itemRows = await db.select({ id: items.id, openingStock: items.openingStock, warehouseId: items.warehouseId })
+    .from(items).where(inArray(items.id, itemIds));
+  const ledgerConds = [inArray(stockLedger.itemId, itemIds)];
+  if (companyId != null) ledgerConds.push(eq(stockLedger.companyId, companyId));
+  if (warehouseId != null) ledgerConds.push(eq(stockLedger.warehouseId, warehouseId));
+  const moves = await db.select().from(stockLedger).where(and(...ledgerConds));
+  for (const it of itemRows) map.set(it.id, 0);
+  for (const m of moves) {
+    if (!m.itemId || !map.has(m.itemId)) continue;
+    const isLoss = m.docType === "SRET" && (m.returnCondition === "damaged" || m.returnCondition === "broken");
+    map.set(m.itemId, round2((map.get(m.itemId) ?? 0) + (isLoss ? 0 : num(m.qtyIn) - num(m.qtyOut))));
+  }
+  for (const it of itemRows) {
+    const attributed = warehouseId == null || it.warehouseId == null || it.warehouseId === warehouseId;
+    if (attributed) map.set(it.id, round2((map.get(it.id) ?? 0) + num(it.openingStock)));
+  }
+  return map;
+}
+
+/**
+ * Sales-document guards:
+ *  - QUOT / SO / SINV / POS: the effective sale rate (after line discount)
+ *    must not fall below the item's purchase (cost) rate.
+ *  - SINV / POS: quantity must not exceed saleable stock in the document
+ *    warehouse unless the user holds the negative_stock (Edit) right.
+ * ownDocId (edit): this document's existing lines are added back to the
+ * available stock because its deduction is already in the ledger.
+ */
+async function validateSaleLineRules(opts: {
+  docType: string; lines: SaleLineLike[]; warehouseId: number | null; companyId: number | null;
+  user: { id: number; username: string; role: string }; ownDocId?: number;
+}): Promise<string | null> {
+  const { docType, lines } = opts;
+  const itemIds = [...new Set(lines.map((l) => l.itemId).filter((x): x is number => !!x))];
+  if (!itemIds.length) return null;
+  const itemRows = await db.select({ id: items.id, code: items.code, name: items.name, costPrice: items.costPrice })
+    .from(items).where(inArray(items.id, itemIds));
+  const itemMap = new Map(itemRows.map((r) => [r.id, r]));
+
+  if (SALE_RATE_DOCS.includes(docType)) {
+    for (const l of lines) {
+      if (!l.itemId || !(num(l.qty) > 0)) continue;
+      const it = itemMap.get(l.itemId);
+      if (!it) continue;
+      const cost = num(it.costPrice);
+      if (cost <= 0) continue;
+      const effRate = l.amount != null ? round2(num(l.amount) / num(l.qty)) : round2(num(l.rate));
+      if (effRate < cost - 0.005) {
+        return `Sale rate خرچ (Purchase Rate) سے کم نہیں ہو سکتا: ${it.code} — ${it.name} کی purchase rate Rs ${cost} ہے، آپ نے Rs ${effRate} درج کی۔`;
+      }
+    }
+  }
+
+  if (STOCK_OUT_SALES.includes(docType)) {
+    const want = new Map<number, number>();
+    for (const l of lines) {
+      if (!l.itemId || l.itemType === "services" || !(num(l.qty) > 0)) continue;
+      want.set(l.itemId, round2((want.get(l.itemId) ?? 0) + num(l.qty)));
+    }
+    if (!want.size) return null;
+    const avail = await availableStockByItem([...want.keys()], opts.warehouseId, opts.companyId);
+    if (opts.ownDocId) {
+      const own = await db.select({ itemId: documentLines.itemId, qty: documentLines.qty, itemType: documentLines.itemType })
+        .from(documentLines).where(eq(documentLines.documentId, opts.ownDocId));
+      for (const o of own) {
+        if (o.itemId && o.itemType !== "services") avail.set(o.itemId, round2((avail.get(o.itemId) ?? 0) + num(o.qty)));
+      }
+    }
+    for (const [iid, need] of want) {
+      const have = avail.get(iid) ?? 0;
+      if (need > have + 0.001) {
+        if (await can(opts.user as never, "negative_stock", "edit")) continue;
+        const it = itemMap.get(iid);
+        return `Qty دستیاب اسٹاک سے زیادہ ہے: ${it?.code ?? iid} — ${it?.name ?? ""} اسٹاک میں ${have} ہے، آپ نے ${need} درج کی۔ (اسٹاک سے زیادہ فروخت کے لیے negative_stock کا حق چاہیے — Settings → Permissions)`;
+      }
+    }
   }
   return null;
 }
@@ -239,6 +331,13 @@ export async function POST(req: Request) {
       subtotal += b.amount; salesTaxT += b.salesTax; furtherTaxT += b.furtherTax; aitT += b.aitAmount;
       return b;
     });
+    const convErr = await validateSaleLineRules({
+      docType: target,
+      lines: selected.map((x, i) => ({ itemId: x.src.itemId, qty: x.qty, rate: num(x.src.rate), amount: built[i].amount, itemType: x.src.itemType ?? undefined })),
+      warehouseId: src[0].warehouseId, companyId: writeScope.companyId, user,
+    });
+    if (convErr) return NextResponse.json({ error: convErr }, { status: 400 });
+
     const srcSub = num(src[0].subtotal);
     const ratio = srcSub > 0 ? subtotal / srcSub : 0;
     const discountLumpsumNew = completesAll ? num(src[0].discountLumpsum) : round2(num(src[0].discountLumpsum) * ratio);
@@ -284,6 +383,7 @@ export async function POST(req: Request) {
       }
       const dir = STOCK_DIR[target] ?? "none";
       await postStock(createdDoc.id, target, date, createdDoc.warehouseId, plines, dir, `${target} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
+      if (target === "PINV") await syncPurchaseRates(tx, writeScope.companyId, writeScope.branchId, selected.map((x) => x.src.itemId ?? 0), user);
       await postFinancialVoucher({
         docId: createdDoc.id, docType: target, docNo, date, partyId: createdDoc.partyId,
         grandTotal: grand, paidAmount: 0, paymentMode: "credit",
@@ -317,6 +417,10 @@ export async function POST(req: Request) {
         await tx.update(vouchers).set({ status: "Cancelled", narration: sql`concat('CANCELLED - ', narration)` }).where(eq(vouchers.documentId, docId));
       }
       await tx.update(documents).set({ status: sVal }).where(and(eq(documents.id, docId), statusScope));
+      if (docRows[0].docType === "PINV") {
+        const pLines = await tx.select({ itemId: documentLines.itemId }).from(documentLines).where(eq(documentLines.documentId, docId));
+        await syncPurchaseRates(tx, docRows[0].companyId, docRows[0].branchId, pLines.map((r) => r.itemId ?? 0), user);
+      }
       await audit(user.id, user.username, "update-status", "documents", String(docId), { status: sVal }, tx);
       });
     } catch (e) {
@@ -404,6 +508,9 @@ export async function POST(req: Request) {
   const capErr = await validateReturnCaps(docType, linkedInvoiceId, partyId, lines);
   if (capErr) return NextResponse.json({ error: capErr }, { status: 400 });
 
+  const saleErr = await validateSaleLineRules({ docType, lines, warehouseId: h.warehouseId ? Number(h.warehouseId) : null, companyId: writeScope.companyId, user });
+  if (saleErr) return NextResponse.json({ error: saleErr }, { status: 400 });
+
   let doc: typeof documents.$inferSelect;
   try {
     doc = await db.transaction(async (tx) => {
@@ -461,6 +568,7 @@ export async function POST(req: Request) {
     }
     const dir = STOCK_DIR[docType] ?? "none";
     await postStock(createdDoc.id, docType, date, createdDoc.warehouseId, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal", adjDirection: l.adjDirection === "out" ? "out" : "in" })), dir, `${docType} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
+    if (docType === "PINV") await syncPurchaseRates(tx, writeScope.companyId, writeScope.branchId, lines.map((l) => l.itemId ? Number(l.itemId) : 0), user);
     await postFinancialVoucher({
       docId: createdDoc.id, docType, docNo, date, partyId: createdDoc.partyId,
       grandTotal, paidAmount: num(h.paidAmount), paymentMode: createdDoc.paymentMode,
@@ -590,6 +698,13 @@ export async function PUT(req: Request) {
   const capErr = await validateReturnCaps(docType, linkedInvoiceId, partyId, lines, id);
   if (capErr) return NextResponse.json({ error: capErr }, { status: 400 });
 
+  const saleErr = await validateSaleLineRules({ docType, lines, warehouseId: h.warehouseId ? Number(h.warehouseId) : null, companyId: writeScope.companyId, user, ownDocId: id });
+  if (saleErr) return NextResponse.json({ error: saleErr }, { status: 400 });
+
+  const prevPinVItems = docType === "PINV"
+    ? (await db.select({ itemId: documentLines.itemId }).from(documentLines).where(eq(documentLines.documentId, id))).map((r) => r.itemId ?? 0)
+    : [];
+
   try {
     await db.transaction(async (tx) => {
     // Revert/Delete old lines, stock ledger & vouchers
@@ -660,6 +775,7 @@ export async function PUT(req: Request) {
     // Re-post stock ledger + financial vouchers
     const dir = STOCK_DIR[docType] ?? "none";
     await postStock(id, docType, date, h.warehouseId ? Number(h.warehouseId) : null, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), returnCondition: rawLines[idx]?.returnCondition || "normal", adjDirection: l.adjDirection === "out" ? "out" : "in" })), dir, `${docType} ${oldDoc.docNo}`, writeScope.companyId, writeScope.branchId, tx);
+    if (docType === "PINV") await syncPurchaseRates(tx, writeScope.companyId, writeScope.branchId, [...prevPinVItems, ...lines.map((l) => l.itemId ? Number(l.itemId) : 0)], user);
     await postFinancialVoucher({
       docId: id, docType, docNo: oldDoc.docNo, date, partyId,
       grandTotal, paidAmount: num(h.paidAmount), paymentMode: h.paymentMode || "credit",
@@ -686,9 +802,13 @@ export async function DELETE(req: Request) {
   if (rows[0]?.fbrStatus === "synced") {
     return NextResponse.json({ error: "FBR-synced invoice cannot be deleted (fiscal record). Issue a Sales Return (credit note) instead." }, { status: 400 });
   }
+  const delItemIds = rows[0].docType === "PINV"
+    ? (await db.select({ itemId: documentLines.itemId }).from(documentLines).where(eq(documentLines.documentId, id))).map((r) => r.itemId ?? 0)
+    : [];
   try {
     await db.transaction(async (tx) => {
     await deleteDocumentCascade(id, tx);
+    if (delItemIds.length) await syncPurchaseRates(tx, rows[0].companyId, rows[0].branchId, delItemIds, user);
     await audit(user.id, user.username, "delete", "documents", String(id), {}, tx);
     });
   } catch (e) {

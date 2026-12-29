@@ -200,6 +200,7 @@ export function SearchSelect({
   disabled = false,
   emptyText = "No matches found",
   variant = "boxed",
+  onCreate,
 }: {
   value: string | number;
   onChange: (v: string) => void;
@@ -208,6 +209,8 @@ export function SearchSelect({
   searchPlaceholder?: string;
   disabled?: boolean;
   emptyText?: string;
+  /** When set, a "+ create new" row appears for a typed-but-not-found value. */
+  onCreate?: (label: string) => void;
   /** "underline" renders a borderless field with only a bottom line (compact document editors). */
   variant?: "boxed" | "underline";
 }) {
@@ -327,6 +330,13 @@ export function SearchSelect({
               </div>
             )}
           </div>
+          {onCreate && query.trim() && !options.some((o) => o.label.trim().toLowerCase() === query.trim().toLowerCase()) && (
+            <button type="button"
+              className="mt-2 block w-full truncate rounded-lg border border-dashed border-indigo-300 px-2.5 py-1.5 text-left text-sm font-semibold text-indigo-700 hover:bg-indigo-50"
+              onClick={() => { onCreate(query.trim()); setQuery(""); setOpen(false); }}>
+              ＋ {query.trim()} — نیا بنائیں (Create new)
+            </button>
+          )}
         </div>,
         document.body,
       )}
