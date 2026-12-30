@@ -1,0 +1,52 @@
+import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
+import { enterTenantContext } from "@/db";
+import { isCatalogSlug, normalizeSlug } from "@/lib/tenant-catalog";
+import { decodeSession, getSessionUser, type SessionUser } from "@/lib/auth";
+
+/*
+ * Per-request tenant guard. EVERY API route handler, page/layout and
+ * server action must run through here (middleware/layout checks alone
+ * are never enough):
+ *   1. the slug from the URL must exist in the tenant catalog;
+ *   2. that tenant's context is entered, so all `db` queries hit ONLY
+ *      that tenant's own database;
+ *   3. for protected routes, the signed session must exist, be bound
+ *      to the SAME tenant, and belong to an active user of that
+ *      tenant's database (enforced inside getSessionUser).
+ */
+
+export function enterTenant(rawSlug: string): NextResponse | null {
+  const slug = normalizeSlug(rawSlug);
+  if (!isCatalogSlug(slug)) {
+    return NextResponse.json({ error: "Unknown tenant" }, { status: 404 });
+  }
+  enterTenantContext(slug);
+  return null;
+}
+
+export async function requireTenantUser(
+  rawSlug: string,
+): Promise<{ user: SessionUser } | { response: NextResponse }> {
+  const gate = enterTenant(rawSlug);
+  if (gate) return { response: gate };
+  const user = await getSessionUser();
+  if (!user) {
+    return { response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }) };
+  }
+  return { user };
+}
+
+/**
+ * Legacy uploads route (pre-tenant URLs like /api/uploads/<file>): the
+ * tenant is taken from the signed session's own tenant claim — never
+ * from the URL or client input — then the full session is verified
+ * against that tenant's database.
+ */
+export async function requireUserFromTokenTenant(): Promise<SessionUser | null> {
+  const jar = await cookies();
+  const decoded = decodeSession(jar.get("erp_session")?.value);
+  const claimed = decoded?.tenant ? normalizeSlug(decoded.tenant) : "";
+  if (!claimed || enterTenant(claimed)) return null;
+  return getSessionUser();
+}

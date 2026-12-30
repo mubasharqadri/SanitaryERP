@@ -1,4 +1,4 @@
-import { db } from "@/db";
+import { db, getCurrentTenantSlug } from "@/db";
 import {
   companies, branches, currencies, users, permissions, salesmen, accounts,
   warehouses, parties, partySites, items, letterheads, documents, vouchers, stockLedger, incentives,
@@ -8,17 +8,24 @@ import { PAK_CITIES, PAK_AREAS } from "@/lib/pakistan-geo";
 import { hashPassword } from "@/lib/auth";
 import { eq, sql, and, isNull, or } from "drizzle-orm";
 
-let seeded: Promise<void> | null = null;
+// Seeding is cached PER TENANT: each tenant has its own database, so a
+// promise shared across tenants would wrongly skip seeding the others.
+const seededByTenant = new Map<string, Promise<void>>();
 
 export function ensureSeed(): Promise<void> {
-  if (!seeded) seeded = (async () => {
-    await runSeed();
-    await ensureBranchSeed();
-    await ensureTaxSeed();
-  })().catch((e) => {
-    seeded = null;
-    throw e;
-  });
+  const tenant = getCurrentTenantSlug();
+  let seeded = seededByTenant.get(tenant);
+  if (!seeded) {
+    seeded = (async () => {
+      await runSeed();
+      await ensureBranchSeed();
+      await ensureTaxSeed();
+    })().catch((e) => {
+      seededByTenant.delete(tenant);
+      throw e;
+    });
+    seededByTenant.set(tenant, seeded);
+  }
   return seeded;
 }
 

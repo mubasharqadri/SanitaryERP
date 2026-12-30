@@ -1,10 +1,35 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useRouter } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
+import { tenantApiPath, tenantFromPathname, tenantPath } from "@/lib/tenant-path";
 import { createPortal } from "react-dom";
 
+/** Tenant slug of the current browser URL (client event handlers only). */
+export function pathTenant(): string | null {
+  return typeof window !== "undefined" ? tenantFromPathname(window.location.pathname) : null;
+}
+
+/** Prefix an export filename with the current tenant ("shakeel_trial_2026.xls"). */
+export function withTenantFileName(name: string): string {
+  const t = pathTenant();
+  return t ? `${t}_${name}` : name;
+}
+
+/** Current tenant slug from route params (works during SSR too). */
+export function useTenantSlug(): string {
+  const params = useParams();
+  const t = params?.tenant;
+  return typeof t === "string" ? t : "";
+}
+
+/** Hook returning a path prefixer: tp("/dashboard") -> "/{tenant}/dashboard". */
+export function useTenantPath(): (path: string) => string {
+  const slug = useTenantSlug();
+  return useCallback((path: string) => tenantPath(slug || null, path), [slug]);
+}
+
 export async function api<T = unknown>(url: string, opts?: RequestInit): Promise<T> {
-  const res = await fetch(url, { ...opts, headers: { "Content-Type": "application/json", ...(opts?.headers ?? {}) } });
+  const res = await fetch(tenantApiPath(pathTenant(), url), { ...opts, headers: { "Content-Type": "application/json", ...(opts?.headers ?? {}) } });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   return data as T;
@@ -62,7 +87,7 @@ export async function uploadFile(file: File): Promise<string> {
   const prepared = await prepareImageForUpload(file);
   const fd = new FormData();
   fd.append("file", prepared);
-  const res = await fetch("/api/upload", { method: "POST", body: fd });
+  const res = await fetch(tenantApiPath(pathTenant(), "/api/upload"), { method: "POST", body: fd });
   const text = await res.text();
   let data: { url?: string; error?: string } = {};
   try { data = JSON.parse(text); } catch { /* non-JSON body (e.g. proxy error page) */ }
@@ -450,7 +475,7 @@ export function useLetterhead() {
   const [letterhead, setLetterhead] = useState<LetterheadInfo | null>(null);
 
   useEffect(() => {
-    fetch("/api/admin?entity=letterheads")
+    fetch(tenantApiPath(pathTenant(), "/api/admin?entity=letterheads"))
       .then((r) => r.json())
       .then((data) => {
         const rows = (data?.rows ?? []) as LetterheadInfo[];
@@ -480,7 +505,7 @@ const EMPTY_CTX: PrintContext = {
 export function usePrintContext(): PrintContext {
   const [ctx, setCtx] = useState<PrintContext>(EMPTY_CTX);
   useEffect(() => {
-    fetch("/api/print-context").then((r) => (r.ok ? r.json() : Promise.reject())).then((d) => setCtx(d as PrintContext)).catch(() => {});
+    fetch(tenantApiPath(pathTenant(), "/api/print-context")).then((r) => (r.ok ? r.json() : Promise.reject())).then((d) => setCtx(d as PrintContext)).catch(() => {});
   }, []);
   return ctx;
 }
@@ -944,9 +969,13 @@ export function useToast() {
 
 export function LogoutButton() {
   const router = useRouter();
+  const tenant = useTenantSlug();
   return (
     <button
-      onClick={async () => { await fetch("/api/auth", { method: "POST", body: JSON.stringify({ action: "logout" }) }); router.push("/login"); }}
+      onClick={async () => {
+        try { await api("/api/auth", { method: "POST", body: JSON.stringify({ action: "logout" }) }); } catch { /* still navigate to login */ }
+        router.push(tenant ? `/${tenant}/login` : "/login");
+      }}
       className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800">
       ⏻ Logout
     </button>

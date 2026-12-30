@@ -1,6 +1,6 @@
 import { createHmac, scryptSync, randomBytes, timingSafeEqual } from "crypto";
 import { cookies } from "next/headers";
-import { db } from "@/db";
+import { db, getCurrentTenantSlug } from "@/db";
 import { users, permissions } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 
@@ -28,6 +28,8 @@ function secureCookieAttribute(): string {
 }
 
 export type SessionUser = {
+  /** Tenant slug this session is bound to (its own database). Always set for sessions issued after multi-tenancy; legacy cookies without it are rejected. */
+  tenant?: string;
   id: number;
   username: string;
   fullName: string;
@@ -96,6 +98,18 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   const user = decodeSession(jar.get(COOKIE)?.value);
   if (!user) return null;
 
+  // Tenant binding: the signed session must belong to the tenant whose
+  // context this request entered (i.e. the tenant in the URL). A session
+  // issued for another tenant's database is never accepted here, and
+  // legacy cookies without a tenant claim must sign in again.
+  let currentTenant: string | null = null;
+  try {
+    currentTenant = getCurrentTenantSlug();
+  } catch {
+    return null;
+  }
+  if (!user.tenant || user.tenant !== currentTenant) return null;
+
   // A signed cookie must not keep working after the account is disabled or removed.
   const rows = await db.select({ active: users.active, role: users.role }).from(users)
     .where(and(eq(users.id, user.id), eq(users.active, true))).limit(1);
@@ -108,12 +122,14 @@ export async function requireSessionUser(): Promise<SessionUser> {
   return u;
 }
 
-export function sessionCookie(token: string) {
-  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE}${secureCookieAttribute()}`;
+export function sessionCookie(token: string, tenant: string) {
+  // Path-scoped to the tenant subtree: the browser only sends this
+  // tenant's session cookie to this tenant's URLs.
+  return `${COOKIE}=${token}; Path=/${tenant}; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE}${secureCookieAttribute()}`;
 }
 
-export function clearSessionCookie() {
-  return `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secureCookieAttribute()}`;
+export function clearSessionCookie(tenant: string) {
+  return `${COOKIE}=; Path=/${tenant}; HttpOnly; SameSite=Strict; Max-Age=0${secureCookieAttribute()}`;
 }
 
 export const MENU_KEYS = [

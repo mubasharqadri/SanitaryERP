@@ -1,7 +1,7 @@
 "use client";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useApi, PageHead, Btn, Card, Field, inputCls, Table, Badge, SearchSelect, money, useToast, type SearchOption } from "@/components/erp";
+import { useApi, PageHead, Btn, Card, Field, inputCls, Table, Badge, SearchSelect, money, useToast, type SearchOption, withTenantFileName, useTenantPath } from "@/components/erp";
 
 type PartyRow = { id: number; name: string; nameUrdu?: string | null; outstanding?: number; city?: string | null; area?: string | null; phone?: string | null; mobile?: string | null; ntn?: string | null; strn?: string | null; creditLimit?: string | number };
 type DocLine = { description: string | null; qty: string; unit: string | null; rate: string; discountPct: string; amount: string };
@@ -31,6 +31,7 @@ function yearStart() { const d = new Date(); return `${d.getFullYear()}-01-01`; 
 function daysAgo(n: number) { const d = new Date(); d.setDate(d.getDate() - n); return d.toISOString().slice(0, 10); }
 
 export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "vendor"; title: string; icon: string }) {
+  const tp = useTenantPath();
   const isCust = type === "customer";
   const { data: partyData } = useApi<{ parties: PartyRow[] }>(`/api/parties?type=${type}`);
   const [partyId, setPartyId] = useState<string>("");
@@ -90,7 +91,7 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
     const blob = new Blob(["\ufeff" + html], { type: "application/vnd.ms-excel" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = `${isCust ? "customer" : "vendor"}_ledger_${p.id}_${data.from}_${data.to}.xls`;
+    a.href = url; a.download = withTenantFileName(`${isCust ? "customer" : "vendor"}_ledger_${p.id}_${data.from}_${data.to}.xls`);
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     URL.revokeObjectURL(url);
   }
@@ -108,9 +109,9 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
     const canEdit = fbrStatus !== "synced";
     return (
       <span className="flex gap-1.5">
-        <Link href={`${route}?open=${docId}`} className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700">👁 View {DOC_KIND_LABEL[docType] ?? docType}</Link>
+        <Link href={`${tp(route)}?open=${docId}`} className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700">👁 View {DOC_KIND_LABEL[docType] ?? docType}</Link>
         {canEdit ? (
-          <Link href={`${route}?open=${docId}&edit=1`} className="rounded-md bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">✏️ Edit</Link>
+          <Link href={`${tp(route)}?open=${docId}&edit=1`} className="rounded-md bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">✏️ Edit</Link>
         ) : <span className="rounded-md bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-500">🔒 FBR Synced — edit نہیں ہو سکتا</span>}
       </span>
     );
@@ -130,8 +131,8 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
             {e.narration && <span className="text-slate-600">{e.narration}</span>}
             {e.excluded && <Badge tone="amber">⏳ Balance میں شامل نہیں — cheque pending</Badge>}
             <span className="ml-auto flex gap-1.5">
-              <Link href={`/accounts/vouchers?voucher=${e.voucherId}`} className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700">👁 View Voucher</Link>
-              <Link href={`/accounts/vouchers?voucher=${e.voucherId}&edit=1`} className="rounded-md bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">✏️ Edit Voucher</Link>
+              <Link href={`${tp("/accounts/vouchers")}?voucher=${e.voucherId}`} className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700">👁 View Voucher</Link>
+              <Link href={`${tp("/accounts/vouchers")}?voucher=${e.voucherId}&edit=1`} className="rounded-md bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">✏️ Edit Voucher</Link>
             </span>
           </div>
           {vlines.length > 0 && (
@@ -158,8 +159,8 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
                 {e.allocations.map((a, i) => (
                   <span key={i} className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-900 ring-1 ring-emerald-200">
                     {a.docNo} · {a.date} · <b>{money(a.amount)}</b>
-                    {a.docId && a.docType ? <Link href={`${DOC_ROUTE[a.docType] ?? "#"}?open=${a.docId}`} className="text-indigo-700 hover:underline">👁</Link> : null}
-                    {a.docId && a.docType && DOC_ROUTE[a.docType] !== "/pos" ? <Link href={`${DOC_ROUTE[a.docType]}?open=${a.docId}&edit=1`} className="text-slate-600 hover:underline">✏️</Link> : null}
+                    {a.docId && a.docType ? <Link href={`${a.docType && DOC_ROUTE[a.docType] ? tp(DOC_ROUTE[a.docType]) : "#"}?open=${a.docId}`} className="text-indigo-700 hover:underline">👁</Link> : null}
+                    {a.docId && a.docType && DOC_ROUTE[a.docType] !== "/pos" ? <Link href={`${tp(DOC_ROUTE[a.docType])}?open=${a.docId}&edit=1`} className="text-slate-600 hover:underline">✏️</Link> : null}
                   </span>
                 ))}
               </div>
@@ -215,8 +216,8 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
                   {e.allocations.map((a, i) => (
                     <span key={i} className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-900 ring-1 ring-indigo-200">
                       {a.voucherType} {a.voucherNo} · {a.date} · <b>{money(a.amount)}</b>
-                      {a.voucherId ? <Link href={`/accounts/vouchers?voucher=${a.voucherId}`} className="text-indigo-700 hover:underline">👁</Link> : null}
-                      {a.voucherId ? <Link href={`/accounts/vouchers?voucher=${a.voucherId}&edit=1`} className="text-slate-600 hover:underline">✏️</Link> : null}
+                      {a.voucherId ? <Link href={`${tp("/accounts/vouchers")}?voucher=${a.voucherId}`} className="text-indigo-700 hover:underline">👁</Link> : null}
+                      {a.voucherId ? <Link href={`${tp("/accounts/vouchers")}?voucher=${a.voucherId}&edit=1`} className="text-slate-600 hover:underline">✏️</Link> : null}
                     </span>
                   ))}
                 </div>
@@ -236,7 +237,7 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
         sub={isCust ? "کسٹمر کا مکمل کھاتہ — کسی بھی لائن پر کلک کریں، نیچے اس کی Invoice اور Receipt/Payment سامنے آ جائے گی اور وہیں سے Edit بھی ہو سکے گا" : "وینڈر کا مکمل کھاتہ — کسی بھی لائن پر کلک کریں، نیچے اس کی Invoice اور Payment سامنے آ جائے گی اور وہیں سے Edit بھی ہو سکے گا"}
         actions={
           <>
-            {isCust ? <Link href="/accounts/customer-receipts"><Btn tone="success" small>+ New Receipt</Btn></Link> : <Link href="/accounts/vendor-payments"><Btn tone="success" small>+ New Payment</Btn></Link>}
+            {isCust ? <Link href={tp("/accounts/customer-receipts")}><Btn tone="success" small>+ New Receipt</Btn></Link> : <Link href={tp("/accounts/vendor-payments")}><Btn tone="success" small>+ New Payment</Btn></Link>}
             {data && <><Btn tone="ghost" small onClick={() => window.print()}>🖨 Print / PDF</Btn><Btn tone="ghost" small onClick={exportExcel}>⬇️ Excel</Btn></>}
           </>
         }

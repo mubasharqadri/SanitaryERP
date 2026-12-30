@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { Btn, inputCls } from "@/components/erp";
+import { Btn, inputCls, withTenantFileName } from "@/components/erp";
 
 export type FinMode = "branch" | "consolidated";
 
@@ -51,6 +51,6 @@ export function excelFromInner(id: string, title: string, filename: string) {
   const html = `<html><head><meta charset="utf-8"/><style>table{border-collapse:collapse}th,td{border:1px solid #cbd5e1;padding:5px;font-family:Arial}</style></head><body><h2>${title}</h2>${el.innerHTML}</body></html>`;
   const url = URL.createObjectURL(new Blob([html], { type: "application/vnd.ms-excel" }));
   const a = document.createElement("a");
-  a.href = url; a.download = filename;
+  a.href = url; a.download = withTenantFileName(filename);
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
 }
