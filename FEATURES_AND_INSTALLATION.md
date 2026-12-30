@@ -265,9 +265,10 @@ Follow this standard guide to deploy the ERP on a virtual private server (VPS) r
   NODE_ENV=production
   PORT=3000
   ```
-- Run schema migrations:
+- Run schema migrations (single squashed baseline in `drizzle/`; repeat
+  per tenant database — see `drizzle/README.md`):
   ```bash
-  npx drizzle-kit push
+  npx drizzle-kit migrate
   ```
 
 #### 3. Build & Process Management with PM2

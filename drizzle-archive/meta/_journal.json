@@ -1,0 +1,111 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1791281596702,
+      "tag": "0000_regular_wendigo",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1791284864677,
+      "tag": "0001_brainy_brood",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1791358323530,
+      "tag": "0002_fresh_kylun",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1791371340898,
+      "tag": "0003_clean_cloak",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1791524118207,
+      "tag": "0004_bumpy_scorpion",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1791528928274,
+      "tag": "0005_warm_wonder_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1791538413625,
+      "tag": "0006_clean_tony_stark",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1792145553502,
+      "tag": "0007_flimsy_captain_britain",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1792151835221,
+      "tag": "0008_omniscient_mikhail_rasputin",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798279402951,
+      "tag": "0009_stock_adjustment_direction",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1798293481093,
+      "tag": "0010_bilty_driver_transport",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1798295034790,
+      "tag": "0011_receipts_payments_promises",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1798350308564,
+      "tag": "0012_partial_delivery_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1798367302026,
+      "tag": "0013_cities_areas_bilingual",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798563128141,
+      "tag": "0014_item_lookups_rates",
+      "breakpoints": true
+    }
+  ]
+}
