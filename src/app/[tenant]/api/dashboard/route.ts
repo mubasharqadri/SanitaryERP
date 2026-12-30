@@ -1,8 +1,9 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { documents, items, parties, stockLedger, vouchers } from "@/db/schema";
 import { eq, gte, sql, and } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
@@ -12,11 +13,12 @@ import { settlementEffect, settlementAmount } from "@/lib/posting";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "dashboard"))) return forbidden();
   await ensureSeed();
   const today = todayISO();
   const monthStart = today.slice(0, 7) + "-01";
@@ -115,3 +117,5 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string
     fbr: { pending: Number(fbrPend[0]?.c ?? 0), synced: Number(fbrSynced[0]?.c ?? 0) },
   });
 }
+
+export const GET = tenantRoute(handleGET);

@@ -1,8 +1,9 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden, REPORT_PERMISSIONS } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { documents, documentLines, parties, items, stockLedger, vouchers, voucherLines, salesmen, accounts, warehouses } from "@/db/schema";
 import { eq, sql, and, gte, lte, inArray, desc } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
@@ -42,7 +43,7 @@ function finMoney(n: number) {
   return Math.round(n * 100) / 100 === 0 ? "—" : (Math.round(n * 100) / 100).toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -50,6 +51,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   await ensureSeed();
   const url = new URL(req.url);
   const type = url.searchParams.get("type") ?? "sales";
+  if (!(await permitted(user, Object.hasOwn(REPORT_PERMISSIONS, type) ? REPORT_PERMISSIONS[type] : undefined))) return forbidden();
   const from = url.searchParams.get("from") ?? "2000-01-01";
   const to = url.searchParams.get("to") ?? todayISO();
   const su = user as ScopedUser;
@@ -66,7 +68,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
      Accounts — all built on one exhaustive account classification. ---------- */
   if (type === "cashFlow" || type === "fundsFlow" || type === "accountNotes") {
     const r2 = (n: number) => Math.round(n * 100) / 100;
-    const mode = url.searchParams.get("mode") ?? "branch";
+    const mode = user.role === "admin" ? (url.searchParams.get("mode") ?? "branch") : "branch";
     const accs = await loadFinAccounts(su, from, to, mode);
     const buckets = new Map<FinBucket, FinAccount[]>();
     for (const a of accs) {
@@ -501,7 +503,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   if (type === "generalLedger") {
     const accId = Number(url.searchParams.get("accountId"));
     const partyId = url.searchParams.get("partyId") ? Number(url.searchParams.get("partyId")) : null;
-    const branchParam = url.searchParams.get("branch") ?? ""; // "all" = consolidated, numeric = specific branch
+    const branchParam = user.role === "admin" ? (url.searchParams.get("branch") ?? "") : ""; // "all" = consolidated, numeric = specific branch
     const accRows = await db.select().from(accounts).where(and(eq(accounts.id, accId), accountScope)).limit(1);
     if (!accRows[0]) return NextResponse.json({ error: "Account not found" }, { status: 404 });
     const acc = accRows[0];
@@ -962,3 +964,5 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
 
   return NextResponse.json({ error: "Unknown report type" }, { status: 400 });
 }
+
+export const GET = tenantRoute(handleGET);

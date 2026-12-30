@@ -1,3 +1,4 @@
+import { tenantRoute } from "@/lib/tenant";
 import { db } from "@/db";
 import { sql } from "drizzle-orm";
 import { enterTenant } from "@/lib/tenant";
@@ -5,7 +6,7 @@ import { demoDataEnabled } from "@/lib/seed";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const gate = enterTenant(tenant);
   if (gate) return gate;
@@ -37,3 +38,5 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string
   const demo = demoDataEnabled() && docCount !== null && docCount > 0;
   return Response.json({ ok: true, tenant, companies, seeded: companies !== null && companies > 0, documents: docCount, demo });
 }
+
+export const GET = tenantRoute(handleGET);

@@ -1,4 +1,5 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useState } from "react";
 import { api, useApi, PageHead, Table, money, Btn, inputCls, LetterheadPrintWrapper, Modal, PrintDoc, Badge, withTenantFileName } from "@/components/erp";
 
@@ -28,14 +29,7 @@ export default function PurchasesReportPage() {
       </body>
       </html>
     `;
-    const blob = new Blob([html], { type: "application/vnd.ms-excel" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = withTenantFileName(`purchases_report_${from}_to_${to}.xls`);
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    void exportHtmlXlsx(html, withTenantFileName(`purchases_report_${from}_to_${to}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
 
   async function openInvoice(r: Row) {

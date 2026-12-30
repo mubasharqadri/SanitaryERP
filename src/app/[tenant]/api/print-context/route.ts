@@ -1,15 +1,15 @@
+import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { companies, branches, letterheads, fbrSettings } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 
 /** Print branding for the logged-in company + branch selection. */
 export const dynamic = "force-dynamic";
 
-export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -46,3 +46,5 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string
       : null,
   });
 }
+
+export const GET = tenantRoute(handleGET);

@@ -1,12 +1,15 @@
+import { POST as saveDocument } from "@/app/[tenant]/api/documents/route";
+import { permitted, forbidden, documentPermission } from "@/lib/authorization";
+import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
 import { db, type DbExecutor } from "@/db";
-import { items, parties, documents, documentLines, accounts, permissions, salesmen } from "@/db/schema";
+import { items, parties, documents, accounts, permissions, salesmen } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import { can } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
-import { nextDocNo, postStock, postFinancialVoucher, audit } from "@/lib/posting";
+import { audit } from "@/lib/posting";
 import { resolveWriteScope, scopedWhere, type ScopedUser } from "@/lib/scope";
 
 /* =====================================================================
@@ -23,15 +26,15 @@ export const TEMPLATES: Record<string, { headers: string[]; sample: string[] }> 
   },
   salesman: {
     headers: ["name", "phone", "area", "commissionRate", "active", "pictures", "documents"],
-    sample: ["Ali Raza", "0300-1234567", "Gujranwala", "2.5", "true", "/uploads/face.jpg,/uploads/cnic-front.jpg,/uploads/cnic-back.jpg", "/uploads/resume.pdf"],
+    sample: ["EXAMPLE_SALESMAN", "03XX-XXXXXXX", "Gujranwala", "2.5", "true", "/uploads/face.jpg,/uploads/cnic-front.jpg,/uploads/cnic-back.jpg", "/uploads/resume.pdf"],
   },
   customer: {
     headers: ["name", "cnic", "ntn", "strn", "phone", "mobile", "email", "area", "city", "province", "filerStatus", "salesTaxRegistered", "openingBalance", "creditLimit", "pictures", "documents"],
-    sample: ["New Traders", "34101-1234567-8", "1234567-8", "3277876123456", "055-1111111", "0300-1111111", "a@b.pk", "Model Town", "Gujranwala", "Punjab", "filer", "true", "50000", "400000", "/uploads/contact.jpg", "/uploads/ntn.pdf"],
+    sample: ["EXAMPLE_CUSTOMER", "XXXXX-XXXXXXX-X", "XXXXXXX-X", "STRN_FORMAT", "0XX-XXXXXXX", "03XX-XXXXXXX", "name@example.invalid", "Model Town", "Gujranwala", "Punjab", "filer", "true", "50000", "400000", "/uploads/contact.jpg", "/uploads/ntn.pdf"],
   },
   vendor: {
     headers: ["name", "cnic", "ntn", "strn", "phone", "mobile", "email", "area", "city", "province", "filerStatus", "salesTaxRegistered", "openingBalance", "creditLimit", "pictures", "documents"],
-    sample: ["New Vendor Ltd", "", "2345678-1", "3277876111009", "021-1111111", "0300-2222222", "v@b.pk", "SITE", "Karachi", "Sindh", "filer", "true", "0", "1000000", "", ""],
+    sample: ["EXAMPLE_VENDOR", "", "XXXXXXX-X", "STRN_FORMAT", "0XX-XXXXXXX", "03XX-XXXXXXX", "vendor@example.invalid", "SITE", "Karachi", "Sindh", "filer", "true", "0", "1000000", "", ""],
   },
   account: {
     headers: ["code", "name", "type", "openingDebit", "openingCredit", "prevYearDebit", "prevYearCredit", "active"],
@@ -42,36 +45,36 @@ export const TEMPLATES: Record<string, { headers: string[]; sample: string[] }> 
     sample: ["JV", "2026-01-15", "Being office rent", "5400", "50000", "0", "", "Showroom: 100%"],
   },
   sinv: {
-    headers: ["docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "aitSection", "buyerFilerStatus", "paymentMode", "paidAmount", "transportCharges", "laborCharges", "documents"],
-    sample: ["SINV", "2026-01-20", "Haji Traders", "SAN-001", "5", "18500", "0", "18", "goods", "filer", "credit", "0", "1500", "500", ""],
+    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "aitSection", "buyerFilerStatus", "paymentMode", "paidAmount", "transportCharges", "laborCharges", "documents"],
+    sample: ["EXAMPLE-01", "SINV", "2026-01-20", "EXAMPLE_CUSTOMER", "SAN-001", "5", "18500", "0", "18", "goods", "filer", "credit", "0", "1500", "500", ""],
   },
   sret: {
-    headers: ["docType", "date", "partyName", "itemCode", "qty", "rate", "returnCondition", "linkedDocNo", "paymentMode", "documents"],
-    sample: ["SRET", "2026-01-25", "Haji Traders", "SAN-001", "2", "18500", "damaged", "INV-2026-01-0001", "credit", ""],
+    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "returnCondition", "linkedDocNo", "paymentMode", "documents"],
+    sample: ["EXAMPLE-01", "SRET", "2026-01-25", "EXAMPLE_CUSTOMER", "SAN-001", "2", "18500", "damaged", "INV-2026-01-0001", "credit", ""],
   },
   pinv: {
-    headers: ["docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "aitSection", "paymentMode", "paidAmount", "documents"],
-    sample: ["PINV", "2026-01-05", "Pak Ceramics (Pvt) Ltd", "SAN-001", "50", "14500", "0", "18", "goods", "credit", "0", ""],
+    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "aitSection", "paymentMode", "paidAmount", "documents"],
+    sample: ["EXAMPLE-01", "PINV", "2026-01-05", "EXAMPLE_VENDOR", "SAN-001", "50", "14500", "0", "18", "goods", "credit", "0", ""],
   },
   pret: {
-    headers: ["docType", "date", "partyName", "itemCode", "qty", "rate", "returnCondition", "linkedDocNo", "paymentMode", "documents"],
-    sample: ["PRET", "2026-01-08", "Pak Ceramics (Pvt) Ltd", "SAN-001", "3", "14500", "broken", "PINV-2026-01-0001", "credit", ""],
+    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "returnCondition", "linkedDocNo", "paymentMode", "documents"],
+    sample: ["EXAMPLE-01", "PRET", "2026-01-08", "EXAMPLE_VENDOR", "SAN-001", "3", "14500", "broken", "PINV-2026-01-0001", "credit", ""],
   },
   so: {
-    headers: ["docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "documents"],
-    sample: ["SO", "2026-01-10", "Royal Builders", "TIL-001", "200", "2890", "2", "18", ""],
+    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "documents"],
+    sample: ["EXAMPLE-01", "SO", "2026-01-10", "EXAMPLE_CUSTOMER", "TIL-001", "200", "2890", "2", "18", ""],
   },
   po: {
-    headers: ["docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "documents"],
-    sample: ["PO", "2026-01-04", "Lahore Brass Works", "BRS-001", "100", "1150", "0", "18", ""],
+    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "documents"],
+    sample: ["EXAMPLE-01", "PO", "2026-01-04", "EXAMPLE_VENDOR", "BRS-001", "100", "1150", "0", "18", ""],
   },
   quot: {
-    headers: ["docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "validUntil", "documents"],
-    sample: ["QUOT", "2026-01-03", "Modern Bath Gallery", "BRS-003", "4", "22800", "5", "2026-02-28", ""],
+    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "validUntil", "documents"],
+    sample: ["EXAMPLE-01", "QUOT", "2026-01-03", "EXAMPLE_CUSTOMER", "BRS-003", "4", "22800", "5", "2026-02-28", ""],
   },
   adj: {
-    headers: ["docType", "date", "partyName", "itemCode", "qty", "rate", "notes", "documents"],
-    sample: ["ADJ", "2026-01-30", "", "ACC-001", "10", "320", "Physical count adjustment", ""],
+    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "notes", "documents"],
+    sample: ["EXAMPLE-01", "ADJ", "2026-01-30", "", "ACC-001", "10", "320", "Physical count adjustment", ""],
   },
 };
 
@@ -80,7 +83,7 @@ function csvEscape(v: unknown) {
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -104,7 +107,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
       return NextResponse.json({ error: "You do not have download permission" }, { status: 403 });
     }
     const t = TEMPLATES[entity] ?? TEMPLATES.item;
-    const csv = [t.headers.join(","), t.sample.map(csvEscape).join(",")].join("\n");
+    const csv = [["exampleRow", ...t.headers].join(","), ["EXAMPLE", ...t.sample].map(csvEscape).join(",")].join("\n");
     return new NextResponse(csv, {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
@@ -147,16 +150,12 @@ function parseCsv(text: string): string[][] {
   return rows.filter((r) => r.some((c) => c.trim() !== ""));
 }
 
-const STOCK_DIR: Record<string, "in" | "out" | "none"> = {
-  SINV: "out", POS: "out", PINV: "in", SRET: "in", PRET: "out", ADJ: "in",
-  QUOT: "none", SO: "none", PO: "none",
-};
 const PARTY_OF: Record<string, string> = {
   SINV: "customer", POS: "customer", SRET: "customer", QUOT: "customer", SO: "customer",
   PINV: "vendor", PRET: "vendor", PO: "vendor", ADJ: "customer",
 };
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -177,13 +176,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   const entity = String(form.get("entity") ?? "item");
   const file = form.get("file") as unknown as File | null;
   if (!file) return NextResponse.json({ error: "Choose a CSV file first" }, { status: 400 });
+  if (["item","salesman","customer","vendor","account","voucher"].includes(entity) && !(await permitted(user,({item:"items",salesman:"salesmen",customer:"customers",vendor:"vendors",account:"chart",voucher:"vouchers"} as Record<string,string>)[entity],"create")))return forbidden();
   if (!TEMPLATES[entity]) return NextResponse.json({ error: `Unknown entity "${entity}"` }, { status: 400 });
 
   const text = await file.text();
   const parsed = parseCsv(text);
   if (parsed.length < 2) return NextResponse.json({ error: "File has no data rows" }, { status: 400 });
   const headers = parsed[0].map((h) => h.trim());
-  const dataRows = parsed.slice(1);
+  const exampleCol=headers.indexOf("exampleRow");
+  const dataRows = parsed.slice(1).filter(r=>exampleCol<0||r[exampleCol]?.trim().toUpperCase()!=="EXAMPLE");
+  if(!dataRows.length)return NextResponse.json({error:"No actual data rows. Leave the sample marker in the example row, add real rows below it."},{status:400});
 
   // Guard: catch rows whose column count differs from the header (usually an
   // unquoted multi-value field such as pictures/documents containing commas).
@@ -274,10 +276,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
 
   /* --------------------------- Document import --------------------------- */
   const docType = entity.toUpperCase();
+  if (!(await permitted(user,documentPermission(docType),"create"))) return forbidden();
   const groups = new Map<string, string[][]>();
   for (let n = 0; n < dataRows.length; n++) {
     const r = dataRows[n];
-    const key = `${col(r, "date")}|${col(r, "partyName")}`;
+    const key = `${col(r,"externalRef") || `${col(r,"date")}|${col(r,"partyName")}`}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(r);
   }
@@ -286,68 +289,28 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     const first = rows[0];
     const rowNo = dataRows.indexOf(first) + 2;
     try {
-      await db.transaction(async (tx) => {
-        const date = col(first, "date") || todayISO();
-        const party = await partyIdByName(col(first, "partyName"), PARTY_OF[docType] ?? "customer", scopedUser, tx);
-        const docNo = await nextDocNo(docType, date, tx);
+      const date=col(first,"date") || todayISO();
+      const party=await partyIdByName(col(first,"partyName"),PARTY_OF[docType]??"customer",scopedUser,db);
+      const lines=[];
+      for (const r of rows) {
+        const itemId=await itemIdByCode(col(r,"itemCode"),scopedUser,db);
+        if(!itemId) throw new Error("Item not found: "+col(r,"itemCode"));
+        lines.push({itemId,qty:Number(col(r,"qty")),rate:Number(col(r,"rate")),discountPct:Number(col(r,"discountPct")||0),
+          salesTaxRate:col(r,"salesTaxRate") ? Number(col(r,"salesTaxRate")) : undefined,aitSection:col(r,"aitSection")||undefined,
+          returnCondition:col(r,"returnCondition")||"normal",adjDirection:col(r,"adjDirection")||"in"});
+      }
+      let linkedInvoiceId:number|undefined;
+      if(col(first,"linkedDocNo")){
+        const i=(await db.select({id:documents.id}).from(documents).where(and(eq(documents.docNo,col(first,"linkedDocNo")),eq(documents.companyId,writeScope.companyId),eq(documents.branchId,writeScope.branchId))).limit(1))[0];
+        if(!i)throw new Error("Linked invoice not found");
+        linkedInvoiceId=i.id;
+      }
+      const header={docType,date,partyId:party,companyId:writeScope.companyId,branchId:writeScope.branchId,linkedInvoiceId,
+        paymentMode:col(first,"paymentMode")||"credit",paidAmount:Number(col(first,"paidAmount")||0),transportCharges:Number(col(first,"transportCharges")||0),laborCharges:Number(col(first,"laborCharges")||0),
+        salesTaxRate:col(first,"salesTaxRate")?Number(col(first,"salesTaxRate")):undefined,buyerFilerStatus:col(first,"buyerFilerStatus")||undefined,validUntil:col(first,"validUntil")||null,notes:col(first,"notes")||"Imported from CSV",documents:col(first,"documents")||null};
+      const response=await saveDocument(new Request(req.url,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({header,lines})}),ctx);
+      if(!response.ok){const info=await response.json().catch(()=>({}));throw new Error(info.error||"Document rejected");}
 
-        const dRows = await tx.insert(documents).values({
-          docType, docNo, date, partyId: party,
-          subtotal: "0", grandTotal: "0", paidAmount: String(num(col(first, "paidAmount"))),
-          paymentMode: col(first, "paymentMode") || "credit",
-          salesTaxRate: String(num(col(first, "salesTaxRate")) || 18),
-          aitSection: col(first, "aitSection") || "goods",
-          buyerFilerStatus: col(first, "buyerFilerStatus") || "filer",
-          transportCharges: String(num(col(first, "transportCharges"))),
-          laborCharges: String(num(col(first, "laborCharges"))),
-          validUntil: col(first, "validUntil") || null,
-          notes: col(first, "notes") || `Imported from CSV`,
-          documents: col(first, "documents") || null,
-          status: docType === "SO" || docType === "PO" ? "Open" : "Posted",
-          fbrStatus: ["SINV", "POS", "SRET"].includes(docType) ? "not_synced" : "not_required",
-          companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
-        }).returning();
-        const doc = dRows[0];
-
-        let subtotal = 0;
-        const plines: Array<{ itemId: number | null; qty: number; rate: number; returnCondition?: string }> = [];
-        for (const r of rows) {
-          const it = await itemIdByCode(col(r, "itemCode"), scopedUser, tx);
-          if (!it) throw new Error(`item "${col(r, "itemCode")}" not found`);
-          const qty = num(col(r, "qty")), rate = num(col(r, "rate")), dPct = num(col(r, "discountPct"));
-          const amount = Math.round((qty * rate - (qty * rate * dPct) / 100) * 100) / 100;
-          subtotal += amount;
-          await tx.insert(documentLines).values({
-            documentId: doc.id, itemId: it, qty: String(qty), rate: String(rate),
-            discountPct: String(dPct), amount: String(amount),
-            returnCondition: col(r, "returnCondition") || "normal",
-          });
-          plines.push({ itemId: it, qty, rate, returnCondition: col(r, "returnCondition") || "normal" });
-        }
-
-        const taxable = subtotal + num(col(first, "transportCharges")) + num(col(first, "laborCharges"));
-        const stRate = num(col(first, "salesTaxRate")) || 18;
-        const salesTax = Math.round(((taxable * stRate) / 100) * 100) / 100;
-        const grand = Math.round((taxable + salesTax) * 100) / 100;
-
-        await tx.update(documents).set({
-          subtotal: String(Math.round(subtotal * 100) / 100),
-          salesTax: String(salesTax), grandTotal: String(grand),
-        }).where(eq(documents.id, doc.id));
-
-        const dir = STOCK_DIR[docType] ?? "none";
-        await postStock(doc.id, docType, date, null, plines, dir, `${docType} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
-        if (docType !== "QUOT" && docType !== "SO" && docType !== "PO") {
-          await postFinancialVoucher({
-            docId: doc.id, docType, docNo, date, partyId: party,
-            grandTotal: grand, paidAmount: num(col(first, "paidAmount")),
-            paymentMode: col(first, "paymentMode") || "credit",
-            salesTax, furtherTax: 0, aitAmount: 0, createdBy: user.id,
-            companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: null,
-          }, tx);
-        }
-        await audit(user.id, user.username, "import", `documents:${docType}`, String(doc.id), { docNo, rows: rows.length }, tx);
-      });
       ok++;
     } catch (e) {
       errors.push(`Row ${rowNo}: ${e instanceof Error ? e.message : "failed"}`);
@@ -358,7 +321,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   return NextResponse.json({ ok: true, imported: ok, failed: errors.length, errors: errors.slice(0, 15) });
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -376,3 +339,7 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);

@@ -42,18 +42,24 @@
 --      or paste it into pgAdmin / any SQL editor and execute.
 --   3. Open Accounts → Cash Flow Statement (period 2026) to see it live.
 --
--- TO REMOVE THE DEMO DATA LATER: uncomment the cleanup block at the end.
+-- To discard demo data, discard the isolated test database; never run cleanup on real records.
 -- =====================================================================
 
--- Guard: seed chart must exist first.
+-- Guard: use only on disposable, single-company demo database.
+-- The operator must explicitly opt in: SET erp.allow_financial_demo = 'yes';
+-- Guard and all writes share one transaction.
+BEGIN;
 DO $$
 BEGIN
-  IF (SELECT count(*) FROM accounts WHERE code IN ('1001','1002','2200','4200','5400')) < 5 THEN
+  IF current_setting('erp.allow_financial_demo',true) IS DISTINCT FROM 'yes' OR
+     (SELECT count(*) FROM companies)<>1 OR (SELECT count(*) FROM branches)<>1 OR
+     NOT EXISTS(SELECT 1 FROM companies WHERE name='Awami ERP') THEN
+    RAISE EXCEPTION 'Only an explicitly opted-in, disposable single-company demo database is allowed.';
+  END IF;
+  IF (SELECT count(*) FROM accounts WHERE company_id=(SELECT id FROM companies LIMIT 1) AND code IN ('1001','1002','2200','4200','5400')) < 5 THEN
     RAISE EXCEPTION 'Seed chart of accounts not found. Please open the app and log in once first, then run this script again.';
   END IF;
 END $$;
-
-BEGIN;
 
 -- ---------------------------------------------------------------------
 -- 1) Demo accounts (opening balances net to zero: Dr 770,000 = Cr 770,000)
@@ -78,7 +84,7 @@ FROM (VALUES
   ('5800', 'Income Tax Expense',                       'Expense',       0,      0,      0,      0),
   ('5900', 'Miscellaneous Expense (Demo)',             'Expense',       0,      0,      0,      0)
 ) AS v(code, name, type, op_dr, op_cr, pv_dr, pv_cr), co, br
-ON CONFLICT (code) DO NOTHING;
+ON CONFLICT (company_id,code) DO NOTHING;
 
 -- ---------------------------------------------------------------------
 -- 2) Demo journals — all balanced, all dated within 2026
@@ -92,15 +98,15 @@ SELECT 'JV','DEMO-FIN-01','2026-02-10','Purchase of generator and office furnitu
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-01');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 180000, 0, 'Generator purchased'
-FROM vouchers v JOIN accounts a ON a.code = '1430'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1430'
 WHERE v.voucher_no = 'DEMO-FIN-01' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 45000, 0, 'Office furniture purchased'
-FROM vouchers v JOIN accounts a ON a.code = '1400'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1400'
 WHERE v.voucher_no = 'DEMO-FIN-01' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 225000, 'Paid to supplier through bank'
-FROM vouchers v JOIN accounts a ON a.code = '1002'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1002'
 WHERE v.voucher_no = 'DEMO-FIN-01' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V02 · Long-term loan obtained — Financing inflow
@@ -111,11 +117,11 @@ SELECT 'JV','DEMO-FIN-02','2026-03-05','Long-term bank loan obtained (demo)',
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-02');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 500000, 0, 'Loan received in bank'
-FROM vouchers v JOIN accounts a ON a.code = '1002'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1002'
 WHERE v.voucher_no = 'DEMO-FIN-02' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 500000, 'Long-term loan liability'
-FROM vouchers v JOIN accounts a ON a.code = '2310'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '2310'
 WHERE v.voucher_no = 'DEMO-FIN-02' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V03 · Running finance principal repaid — Financing outflow
@@ -126,11 +132,11 @@ SELECT 'JV','DEMO-FIN-03','2026-04-18','Running finance principal repaid (demo)'
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-03');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 120000, 0, 'Principal repaid'
-FROM vouchers v JOIN accounts a ON a.code = '2300'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '2300'
 WHERE v.voucher_no = 'DEMO-FIN-03' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 120000, 'Paid from bank'
-FROM vouchers v JOIN accounts a ON a.code = '1002'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1002'
 WHERE v.voucher_no = 'DEMO-FIN-03' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V04 · Incentive income received
@@ -141,11 +147,11 @@ SELECT 'JV','DEMO-FIN-04','2026-05-22','Incentive income received (demo)',
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-04');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 45000, 0, 'Received in bank'
-FROM vouchers v JOIN accounts a ON a.code = '1002'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1002'
 WHERE v.voucher_no = 'DEMO-FIN-04' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 45000, 'Incentive income'
-FROM vouchers v JOIN accounts a ON a.code = '4200'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '4200'
 WHERE v.voucher_no = 'DEMO-FIN-04' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V05 · Depreciation charged — non-cash expense (Operating add-back)
@@ -156,11 +162,11 @@ SELECT 'JV','DEMO-FIN-05','2026-06-30','Depreciation charged for the period (dem
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-05');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 58000, 0, 'Depreciation expense'
-FROM vouchers v JOIN accounts a ON a.code = '5700'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '5700'
 WHERE v.voucher_no = 'DEMO-FIN-05' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 58000, 'Accumulated depreciation'
-FROM vouchers v JOIN accounts a ON a.code = '1420'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1420'
 WHERE v.voucher_no = 'DEMO-FIN-05' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V06 · Old delivery vehicle sold at book value — Investing inflow (netted)
@@ -171,11 +177,11 @@ SELECT 'JV','DEMO-FIN-06','2026-07-15','Old delivery vehicle sold at book value 
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-06');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 95000, 0, 'Sale proceeds received in bank'
-FROM vouchers v JOIN accounts a ON a.code = '1002'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1002'
 WHERE v.voucher_no = 'DEMO-FIN-06' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 95000, 'Vehicle derecognised at book value'
-FROM vouchers v JOIN accounts a ON a.code = '1410'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1410'
 WHERE v.voucher_no = 'DEMO-FIN-06' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V07 · Owner drawings — Financing outflow
@@ -186,11 +192,11 @@ SELECT 'JV','DEMO-FIN-07','2026-08-10','Owner drawings for personal use (demo)',
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-07');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 60000, 0, 'Drawings'
-FROM vouchers v JOIN accounts a ON a.code = '3210'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '3210'
 WHERE v.voucher_no = 'DEMO-FIN-07' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 60000, 'Paid in cash'
-FROM vouchers v JOIN accounts a ON a.code = '1001'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1001'
 WHERE v.voucher_no = 'DEMO-FIN-07' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V08 · Advance received from a customer — working-capital inflow
@@ -201,11 +207,11 @@ SELECT 'JV','DEMO-FIN-08','2026-09-01','Advance received from customer against o
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-08');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 85000, 0, 'Advance received in bank'
-FROM vouchers v JOIN accounts a ON a.code = '1002'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1002'
 WHERE v.voucher_no = 'DEMO-FIN-08' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 85000, 'Advance liability'
-FROM vouchers v JOIN accounts a ON a.code = '2230'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '2230'
 WHERE v.voucher_no = 'DEMO-FIN-08' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V09 · Prepaid insurance paid — other current asset outflow
@@ -216,11 +222,11 @@ SELECT 'JV','DEMO-FIN-09','2026-10-20','Prepaid insurance paid (demo)',
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-09');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 24000, 0, 'Prepaid insurance'
-FROM vouchers v JOIN accounts a ON a.code = '1320'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1320'
 WHERE v.voucher_no = 'DEMO-FIN-09' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 24000, 'Paid from bank'
-FROM vouchers v JOIN accounts a ON a.code = '1002'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1002'
 WHERE v.voucher_no = 'DEMO-FIN-09' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V10 · Capital introduced by partner — Financing inflow
@@ -231,11 +237,11 @@ SELECT 'JV','DEMO-FIN-10','2026-11-08','Capital introduced by partner (demo)',
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-10');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 150000, 0, 'Capital received in cash'
-FROM vouchers v JOIN accounts a ON a.code = '1001'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '1001'
 WHERE v.voucher_no = 'DEMO-FIN-10' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 150000, 'Partner capital'
-FROM vouchers v JOIN accounts a ON a.code = '3200'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '3200'
 WHERE v.voucher_no = 'DEMO-FIN-10' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V11 · Salaries accrued (not yet paid) — working-capital inflow
@@ -246,11 +252,11 @@ SELECT 'JV','DEMO-FIN-11','2026-11-25','Salaries accrued for the month (demo)',
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-11');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 30000, 0, 'Salaries expense'
-FROM vouchers v JOIN accounts a ON a.code = '5400'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '5400'
 WHERE v.voucher_no = 'DEMO-FIN-11' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 30000, 'Salaries payable'
-FROM vouchers v JOIN accounts a ON a.code = '2220'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '2220'
 WHERE v.voucher_no = 'DEMO-FIN-11' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- V12 · Income-tax expense accrued — Taxation note
@@ -261,11 +267,11 @@ SELECT 'JV','DEMO-FIN-12','2026-12-15','Income tax expense accrued (demo)',
 WHERE NOT EXISTS (SELECT 1 FROM vouchers WHERE voucher_no = 'DEMO-FIN-12');
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 32000, 0, 'Income tax expense'
-FROM vouchers v JOIN accounts a ON a.code = '5800'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '5800'
 WHERE v.voucher_no = 'DEMO-FIN-12' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id);
 INSERT INTO voucher_lines (voucher_id, account_id, debit, credit, narration)
 SELECT v.id, a.id, 0, 32000, 'Income tax payable'
-FROM vouchers v JOIN accounts a ON a.code = '2200'
+FROM vouchers v JOIN accounts a ON a.company_id=v.company_id AND a.code = '2200'
 WHERE v.voucher_no = 'DEMO-FIN-12' AND NOT EXISTS (SELECT 1 FROM voucher_lines vl WHERE vl.voucher_id = v.id AND vl.account_id = a.id);
 
 -- ---------------------------------------------------------------------
@@ -281,10 +287,4 @@ FROM vouchers WHERE voucher_no LIKE 'DEMO-FIN-%' ORDER BY voucher_no;
 COMMIT;
 
 -- =====================================================================
--- CLEANUP — uncomment the next two lines to remove ALL demo data again
--- (voucher lines are deleted automatically via cascade; order matters):
---
--- DELETE FROM vouchers WHERE voucher_no LIKE 'DEMO-FIN-%';
--- DELETE FROM accounts WHERE code IN ('1400','1410','1420','1430','1320',
---   '2300','2310','2220','2230','3200','3210','5700','5800','5900');
--- =====================================================================
+-- Cleanup: discard the isolated demo database; never delete business data by account code.

@@ -1,22 +1,23 @@
+import { persistAttachment, usesBlob } from "@/lib/private-attachments";
+import { tenantRoute } from "@/lib/tenant";
 import { randomBytes } from "crypto";
-import { mkdir, writeFile } from "fs/promises";
-import { join } from "path";
 import { NextResponse } from "next/server";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
-import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL, UPLOAD_EXTENSION_BY_MIME, uploadDirectoryForTenant } from "@/lib/uploads";
+import { MAX_UPLOAD_BYTES, UPLOAD_EXTENSION_BY_MIME } from "@/lib/uploads";
 
 export const dynamic = "force-dynamic";
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
 
+  const max=usesBlob()? 4*1024*1024:MAX_UPLOAD_BYTES;
+  const MAX_UPLOAD_LABEL=usesBlob()?"4 MB":"25 MB";
   const contentLength = Number(req.headers.get("content-length"));
   // Multipart framing needs some headroom, but this still rejects oversized requests early.
-  if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES + 1024 * 1024) {
+  if (Number.isFinite(contentLength) && contentLength > max + 256 * 1024) {
     return NextResponse.json({ error: `File exceeds the ${MAX_UPLOAD_LABEL} limit` }, { status: 413 });
   }
 
@@ -29,7 +30,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     if (file.size === 0) {
       return NextResponse.json({ error: "Empty files are not allowed" }, { status: 400 });
     }
-    if (file.size > MAX_UPLOAD_BYTES) {
+    if (file.size > max) {
       return NextResponse.json({ error: `File exceeds the ${MAX_UPLOAD_LABEL} limit` }, { status: 413 });
     }
 
@@ -41,12 +42,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
 
     const bytes = await file.arrayBuffer();
     const buffer = Buffer.from(bytes);
-    const uploadsDir = uploadDirectoryForTenant(tenant);
-    await mkdir(uploadsDir, { recursive: true });
-
-    const uniqueName = `${randomBytes(16).toString("hex")}.${extension}`;
-    const filePath = join(/*turbopackIgnore: true*/ uploadsDir, uniqueName);
-    await writeFile(filePath, buffer, { flag: "wx" });
+    const uniqueName=`${randomBytes(16).toString("hex")}.${extension}`;
+    await persistAttachment(tenant,user,uniqueName,mime,buffer);
 
     return NextResponse.json({ ok: true, url: `/${tenant}/api/uploads/${uniqueName}`, name: file.name });
   } catch (e) {
@@ -54,3 +51,5 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     return NextResponse.json({ error: "Upload failed — please check server storage permissions / disk space, or try a smaller file." }, { status: 500 });
   }
 }
+
+export const POST = tenantRoute(handlePOST);

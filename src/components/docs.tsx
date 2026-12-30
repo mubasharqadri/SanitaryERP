@@ -1,4 +1,5 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption, withTenantFileName } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
@@ -377,12 +378,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       <tr><td colspan="3"><b>Total</b></td><td><b>${Math.round(totQty * 100) / 100}</b></td><td colspan="5"></td><td><b>${Math.round(totNet * 100) / 100}</b></td><td><b>${Math.round(totST * 100) / 100}</b></td><td></td></tr>
       <tr><td colspan="9"><b>Grand Total</b></td><td colspan="3"><b>${num(d.grandTotal)}</b></td></tr>
       </tbody></table></body></html>`;
-    const blob = new Blob(["\ufeff" + html], { type: "application/vnd.ms-excel" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = withTenantFileName(`${d.docNo}.xls`);
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    void exportHtmlXlsx(html, withTenantFileName(`${d.docNo}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
   const isWalkin = !!party && party.name.toLowerCase().includes("walk-in");
   const isRet = docType === "SRET" || docType === "PRET";

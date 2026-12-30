@@ -1,3 +1,22 @@
+import { db } from "@/db";
+import { authLoginAttempts } from "@/db/schema";
+import { eq, lt, sql } from "drizzle-orm";
+
+/** Atomically reserve one attempt across every serverless instance of a tenant. */
+export async function reserveLoginAttempt(key: string) {
+  const now = new Date();
+  const resetAt = new Date(now.getTime()+WINDOW_MS);
+  return db.transaction(async tx => {
+    await tx.delete(authLoginAttempts).where(lt(authLoginAttempts.resetAt,now));
+    const row=(await tx.insert(authLoginAttempts).values({key,count:1,resetAt})
+      .onConflictDoUpdate({target:authLoginAttempts.key,set:{
+        count:sql`case when ${authLoginAttempts.resetAt} <= ${now} then 1 else least(${authLoginAttempts.count}+1, ${MAX_ATTEMPTS+1}) end`,
+        resetAt:sql`case when ${authLoginAttempts.resetAt} <= ${now} then ${resetAt} else ${authLoginAttempts.resetAt} end`
+      }}).returning())[0];
+    return {allowed:row.count<=MAX_ATTEMPTS,retryAfter:Math.max(1,Math.ceil((row.resetAt.getTime()-now.getTime())/1000))};
+  });
+}
+export async function clearDurableLoginAttempts(key:string) { await db.delete(authLoginAttempts).where(eq(authLoginAttempts.key,key)); }
 type LoginAttempt = { count: number; resetAt: number };
 
 const WINDOW_MS = 15 * 60 * 1000;

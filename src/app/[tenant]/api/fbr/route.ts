@@ -1,8 +1,9 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { fbrSettings, fbrLogs, documents } from "@/db/schema";
 import { eq, desc, sql } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
@@ -52,26 +53,30 @@ export async function syncDocument(docId: number, user: { id: number; username: 
 }
 
 /* GET → settings + queue + stats (+ logs when ?documentId=) */
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (user.role !== "admin") return forbidden();
+  if (!(await permitted(user, "fbr_sync"))) return forbidden();
   await ensureSeed();
   const url = new URL(req.url);
   const docId = url.searchParams.get("documentId");
+  if(!user.companyId)return forbidden();
   if (docId) {
+    if(!(await db.select({id:documents.id}).from(documents).where(sql`${documents.id}=${Number(docId)} and ${documents.companyId}=${user.companyId}`).limit(1))[0])return forbidden();
     const logs = await db.select().from(fbrLogs).where(eq(fbrLogs.documentId, Number(docId))).orderBy(desc(fbrLogs.id)).limit(20);
     const built = await buildFbrPayload(Number(docId));
     const preview = "error" in built ? { error: built.error } : { payload: built.payload, validation: validateFbrPayload(built.payload) };
     return NextResponse.json({ logs, preview });
   }
-  const settings = await getFbrSettings();
+  const settings = await getFbrSettings(user.companyId);
   const fbrTypes = [...FBR_DOC_TYPES];
   const queue = await db.select().from(documents)
-    .where(sql`${documents.docType} in (${sql.join(fbrTypes.map((t) => sql`${t}`), sql`,`)})`)
+    .where(sql`${documents.companyId}=${user.companyId} and ${documents.docType} in (${sql.join(fbrTypes.map((t) => sql`${t}`), sql`,`)})`)
     .orderBy(desc(documents.date), desc(documents.id)).limit(200);
-  const logs = await db.select().from(fbrLogs).orderBy(desc(fbrLogs.id)).limit(30);
+  const logs = await db.select().from(fbrLogs).where(sql`${fbrLogs.documentId} in (select id from documents where company_id=${user.companyId})`).orderBy(desc(fbrLogs.id)).limit(30);
   const stats = {
     total: queue.length,
     synced: queue.filter((d) => d.fbrStatus === "synced").length,
@@ -88,18 +93,20 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
 }
 
 /* POST → save-settings | test | sync | bulk */
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (user.role !== "admin") return forbidden();
+  if (!(await permitted(user, "fbr_sync", "edit"))) return forbidden();
   await ensureSeed();
   const body = await req.json();
   const action = body.action as string;
 
   if (action === "save-settings") {
     if (user.role !== "admin") return NextResponse.json({ error: "Admin only" }, { status: 403 });
-    const s = await getFbrSettings();
+    const s = await getFbrSettings(user.companyId);
     const d = body.data ?? {};
     await db.update(fbrSettings).set({
       businessName: d.businessName ?? s.businessName,
@@ -120,7 +127,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   }
 
   if (action === "test") {
-    const s = await getFbrSettings();
+    const s = await getFbrSettings(user.companyId);
     const errors: string[] = [];
     if (!validateNTN(s.ntn)) errors.push(`Seller NTN "${s.ntn || "—"}" invalid — FBR format is 1234567-8.`);
     if (!validateSTRN(s.strn)) errors.push(`Seller STRN "${s.strn || "—"}" invalid — FBR numeric STRN (10–15 digits).`);
@@ -135,6 +142,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   }
 
   if (action === "sync") {
+    if(!(await db.select({id:documents.id}).from(documents).where(sql`${documents.id}=${Number(body.documentId)} and ${documents.companyId}=${user.companyId}`).limit(1))[0])return forbidden();
     const res = await syncDocument(Number(body.documentId), user);
     if (!res.ok) return NextResponse.json({ ok: false, errors: res.errors, warnings: res.warnings }, { status: 400 });
     return NextResponse.json({ ok: true, fbrInvoiceNo: res.fbrInvoiceNo, usin: res.usin, warnings: res.warnings });
@@ -145,13 +153,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     let list = ids;
     if (!list.length) {
       const pending = await db.select({ id: documents.id }).from(documents)
-        .where(sql`${documents.docType} in ('SINV','POS','SRET') and ${documents.fbrStatus} in ('not_synced','failed','queued')`)
+        .where(sql`${documents.companyId}=${user.companyId} and ${documents.docType} in ('SINV','POS','SRET') and ${documents.fbrStatus} in ('not_synced','failed','queued')`)
         .limit(50);
       list = pending.map((p) => p.id);
     }
     const results: Array<{ id: number; ok: boolean; fbrInvoiceNo?: string; error?: string }> = [];
     for (const id of list.slice(0, 50)) {
       try {
+        if(!(await db.select({id:documents.id}).from(documents).where(sql`${documents.id}=${id} and ${documents.companyId}=${user.companyId}`).limit(1))[0]){results.push({id,ok:false,error:"Document not found"});continue;}
         const r = await syncDocument(id, user);
         results.push(r.ok ? { id, ok: true, fbrInvoiceNo: r.fbrInvoiceNo } : { id, ok: false, error: r.errors.join(" | ") });
       } catch (e) {
@@ -164,3 +173,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
 
   return NextResponse.json({ error: "Unknown action" }, { status: 400 });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);

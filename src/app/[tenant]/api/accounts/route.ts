@@ -1,8 +1,9 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { accounts, voucherLines, vouchers, branches } from "@/db/schema";
 import { eq, sql, and, gte, lte } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
@@ -11,11 +12,12 @@ import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, ["chart","trial","pl","balance_sheet","vouchers","general_ledger","cash_flow","funds_flow","account_notes"]))) return forbidden();
   await ensureSeed();
   
   const url = new URL(req.url);
@@ -26,10 +28,10 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
 
   // Branch mode: "branch" (session branch, default) | "consolidated" (all branches of the company)
   // | "comparative" (consolidated totals + per-branch split). Optional branchId pins one branch.
-  const mode = url.searchParams.get("mode") ?? "branch";
+  const mode = user.role === "admin" ? (url.searchParams.get("mode") ?? "branch") : "branch";
   const su = user as ScopedUser;
   const companyOnlyScope = su.companyId != null ? eq(vouchers.companyId, su.companyId) : voucherScope;
-  const pinBranch = url.searchParams.get("branchId") ? Number(url.searchParams.get("branchId")) : null;
+  const pinBranch = user.role === "admin" && url.searchParams.get("branchId") ? Number(url.searchParams.get("branchId")) : null;
 
   const rows = await db.select().from(accounts).where(masterScope).orderBy(accounts.code);
 
@@ -93,11 +95,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ accounts: out, mode });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "chart", "create"))) return forbidden();
   const body = await req.json();
   let writeScope;
   try { writeScope = await resolveWriteScope(user as ScopedUser, body.companyId ? Number(body.companyId) : undefined, body.branchId ? Number(body.branchId) : undefined); }
@@ -120,11 +123,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   }
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "chart", "edit"))) return forbidden();
   const body = await req.json();
   const id = Number(body.id);
   const rowScope = scopedWhere(user as ScopedUser, accounts.companyId, accounts.branchId, { allowCompanyWide: true });
@@ -142,11 +146,12 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ ok: true });
 }
 
-export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "chart", "del"))) return forbidden();
   const url = new URL(req.url);
   const id = Number(url.searchParams.get("id"));
   const rowScope = scopedWhere(user as ScopedUser, accounts.companyId, accounts.branchId, { allowCompanyWide: true });
@@ -158,3 +163,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
   await audit(user.id, user.username, "delete", "accounts", String(id), {});
   return NextResponse.json({ ok: true });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);
+export const DELETE = tenantRoute(handleDELETE);

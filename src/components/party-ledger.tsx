@@ -1,4 +1,5 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useApi, PageHead, Btn, Card, Field, inputCls, Table, Badge, SearchSelect, money, useToast, type SearchOption, withTenantFileName, useTenantPath } from "@/components/erp";
@@ -88,12 +89,7 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
       <p>Period: ${esc(data.from)} to ${esc(data.to)} &nbsp;|&nbsp; Opening: ${data.openingBalance} &nbsp;|&nbsp; Closing: ${data.closingBalance}</p>
       <table><thead><tr><th>#</th><th>Date</th><th>Ref</th><th>Details</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead>
       <tbody>${rows}</tbody></table></body></html>`;
-    const blob = new Blob(["\ufeff" + html], { type: "application/vnd.ms-excel" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = withTenantFileName(`${isCust ? "customer" : "vendor"}_ledger_${p.id}_${data.from}_${data.to}.xls`);
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    void exportHtmlXlsx(html, withTenantFileName(`${isCust ? "customer" : "vendor"}_ledger_${p.id}_${data.from}_${data.to}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
 
   const overLimit = isCust && data && Number(selParty?.creditLimit ?? data.party.creditLimit) > 0 && data.closingBalance > Number(selParty?.creditLimit ?? data.party.creditLimit);

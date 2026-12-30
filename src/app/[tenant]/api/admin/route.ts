@@ -1,16 +1,18 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { users, permissions, salesmen, letterheads, companies, currencies, warehouses, branches, auditLog, incentives, documents, vouchers, stockLedger } from "@/db/schema";
 import { eq, desc, sql, and } from "drizzle-orm";
 import { hashPassword, MENU_KEYS } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
-import { ensureSeed } from "@/lib/seed";
+import { ensureSeed, provisionCompanyChart } from "@/lib/seed";
 import { audit } from "@/lib/posting";
 import { scopedWhere, type ScopedUser } from "@/lib/scope";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -58,10 +60,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
     return NextResponse.json({ rows: await db.select().from(warehouses).where(w) });
   }
   if (entity === "incentives") {
+    if (!(await permitted(user, "commission"))) return forbidden();
     const w = scopedWhere(scopeUser, incentives.companyId, incentives.branchId, { branchOperational: true });
     return NextResponse.json({ rows: await db.select().from(incentives).where(w).orderBy(desc(incentives.date)).limit(200) });
   }
   if (entity === "audit") {
+    if (!(await permitted(user, "audit_log"))) return forbidden();
     const w = scopedWhere(scopeUser, auditLog.companyId, auditLog.branchId, { branchOperational: true });
     const rows = await db.select().from(auditLog).where(w).orderBy(desc(auditLog.id)).limit(300);
     return NextResponse.json({ rows });
@@ -69,7 +73,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ error: "Unknown entity" }, { status: 400 });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -134,9 +138,15 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     return NextResponse.json({ row: rows[0] });
   }
   if (entity === "companies") {
-    if (d.isDefault) await db.update(companies).set({ isDefault: false });
-    const rows = await db.insert(companies).values({ name: d.name, address: d.address || null, phone: d.phone || null, email: d.email || null, ntn: d.ntn || null, strn: d.strn || null, baseCurrencyId: d.baseCurrencyId ? Number(d.baseCurrencyId) : null, isDefault: !!d.isDefault, documents: d.documents || null }).returning();
-    return NextResponse.json({ row: rows[0] });
+    const row=await db.transaction(async tx=>{
+      if(d.isDefault) await tx.update(companies).set({isDefault:false});
+      const c=(await tx.insert(companies).values({name:d.name,address:d.address||null,phone:d.phone||null,email:d.email||null,ntn:d.ntn||null,strn:d.strn||null,baseCurrencyId:d.baseCurrencyId?Number(d.baseCurrencyId):null,isDefault:!!d.isDefault,documents:d.documents||null}).returning())[0];
+      const b=(await tx.insert(branches).values({companyId:c.id,code:"HO",name:"Head Office",isHeadOffice:true,active:true}).returning())[0];
+      await provisionCompanyChart(tx,c.id,b.id);
+      await audit(user.id,user.username,"create","companies",String(c.id),{name:c.name},tx);
+      return c;
+    });
+    return NextResponse.json({row});
   }
   if (entity === "currencies") {
     const rows = await db.insert(currencies).values({ code: d.code, name: d.name, symbol: d.symbol || "Rs", rateToBase: String(d.rateToBase ?? 1), isBase: !!d.isBase }).returning();
@@ -153,7 +163,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   return NextResponse.json({ error: "Unknown entity" }, { status: 400 });
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -216,7 +226,7 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ error: "Unknown entity" }, { status: 400 });
 }
 
-export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -250,3 +260,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
   else return NextResponse.json({ error: "Unknown entity" }, { status: 400 });
   return NextResponse.json({ ok: true });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);
+export const DELETE = tenantRoute(handleDELETE);

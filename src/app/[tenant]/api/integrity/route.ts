@@ -1,8 +1,8 @@
+import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { vouchers, voucherLines, stockLedger, documents, documentLines, items, fbrSettings } from "@/db/schema";
 import { sql } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
@@ -12,7 +12,7 @@ type Check = { name: string; status: "pass" | "warn" | "fail"; detail: string };
 
 export const dynamic = "force-dynamic";
 
-export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -120,3 +120,5 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string
 
   return NextResponse.json({ checks, summary: { pass: checks.filter((c) => c.status === "pass").length, warn: checks.filter((c) => c.status === "warn").length, fail: checks.filter((c) => c.status === "fail").length } });
 }
+
+export const GET = tenantRoute(handleGET);

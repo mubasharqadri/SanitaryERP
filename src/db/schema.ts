@@ -104,6 +104,30 @@ export const users = pgTable(
   ]
 );
 
+/** Server-side session registry. A cookie alone never authorizes access. */
+export const authSessions = pgTable("auth_sessions", {
+  id: varchar("id", {length: 64}).primaryKey(),
+  userId: integer("user_id").notNull().references(() => users.id, {onDelete: "cascade"}),
+  expiresAt: timestamp("expires_at", {withTimezone: true}).notNull(),
+}, t => [index("auth_sessions_user_idx").on(t.userId), index("auth_sessions_expiry_idx").on(t.expiresAt)]);
+
+export const authLoginAttempts = pgTable("auth_login_attempts", {
+  key: varchar("key", {length: 128}).primaryKey(),
+  count: integer("count").notNull().default(0),
+  resetAt: timestamp("reset_at", {withTimezone:true}).notNull(),
+}, t => [index("auth_login_attempts_reset_idx").on(t.resetAt)]);
+
+export const attachments = pgTable("attachments", {
+  id:varchar("id",{length:80}).primaryKey(),
+  userId:integer("user_id").references(()=>users.id,{onDelete:"set null"}),
+  companyId:integer("company_id").notNull().references(()=>companies.id,{onDelete:"restrict"}),
+  branchId:integer("branch_id").references(()=>branches.id,{onDelete:"restrict"}),
+  mime:varchar("mime",{length:120}).notNull(),
+  storageKey:text("storage_key").notNull(),
+  storageBackend:varchar("storage_backend",{length:12}).notNull(),
+  size:integer("size").notNull(),
+  createdAt:timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+},t=>[index("attachments_company_idx").on(t.companyId,t.branchId)]);
 /* ============ Permissions (Odoo-like menu rights) ============ */
 export const permissions = pgTable(
   "permissions",
@@ -179,7 +203,7 @@ export const accounts = pgTable(
     deletedAt: timestamp("deleted_at"),
   },
   (t) => [
-    uniqueIndex("accounts_code_uidx").on(t.code),
+    uniqueIndex("accounts_company_code_uidx").on(t.companyId, t.code),
     index("accounts_company_idx").on(t.companyId),
     index("accounts_branch_idx").on(t.branchId),
     index("accounts_type_idx").on(t.type),

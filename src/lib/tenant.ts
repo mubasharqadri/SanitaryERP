@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { enterTenantContext } from "@/db";
+import { enterTenantContext, runTenantContext } from "@/db";
 import { isCatalogSlug, normalizeSlug } from "@/lib/tenant-catalog";
 import { decodeSession, getSessionCookieValues, getSessionUser, type SessionUser } from "@/lib/auth";
 
@@ -53,4 +53,13 @@ export async function requireUserFromTokenTenant(): Promise<SessionUser | null> 
     if (user) return user;
   }
   return null;
+}
+
+/** Preserve the tenant context for the entire route promise, not only one call. */
+export function tenantRoute<P extends {tenant:string}>(handler: (req:Request, ctx:{params:Promise<P>})=>Promise<Response>) {
+  return async (req:Request, ctx:{params:Promise<P>}) => {
+    const slug=normalizeSlug((await ctx.params).tenant);
+    if (!isCatalogSlug(slug)) return NextResponse.json({error:"Unknown tenant"},{status:404});
+    return runTenantContext(slug,()=>handler(req,ctx));
+  };
 }

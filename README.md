@@ -46,3 +46,8 @@ Uploads require an authenticated, active user. The API accepts a fixed set of do
 ## FBR synchronization
 
 Sandbox mode uses the built-in simulator and clearly marks its IRN/QR values as simulated. Production mode fails closed until a verified PRAL connector is configured; the application does not report a simulated submission as a live FBR sync.
+
+## Audit-hardening release
+Before upgrading an existing deployment, see [safe migration / provisioning instructions](drizzle/README.md). This release changes login session storage, account code uniqueness, API authorization and attachment access. Existing cookies require a new login. Admins should review per-user module rights. Real tenants are never populated with sample data through a regular page request. Set the protected demo allowlist only on a disposable test tenant. The JSON Backup screen is a business-data export, not a complete disaster-recovery backup; use PostgreSQL backup/restore and private file storage backups for disaster recovery.
+
+FBR remains fail-closed in production pending a verified live PRAL connector. Do not enable live invoicing until approved and tested.

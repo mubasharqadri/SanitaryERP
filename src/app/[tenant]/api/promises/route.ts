@@ -1,8 +1,9 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { parties, vouchers, paymentPromises } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
@@ -11,11 +12,12 @@ import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "payment_promises"))) return forbidden();
   await ensureSeed();
   const url = new URL(req.url);
   const status = url.searchParams.get("status") ?? "open";
@@ -67,11 +69,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ rows: out, today: todayISO() });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "payment_promises", "edit"))) return forbidden();
   await ensureSeed();
   const body = await req.json().catch(() => ({}));
   const action = String(body.action || "create");
@@ -140,3 +143,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
 
   return NextResponse.json({ error: "Unknown action" }, { status: 400 });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);

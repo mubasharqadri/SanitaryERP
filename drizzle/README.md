@@ -1,46 +1,25 @@
-# Database migrations
+# Safe database migrations
+Run per tenant against a verified isolated test database or backed-up production target during an approved maintenance window. Do not use the database containing live customer data for development tests.
 
-This folder contains the **single squashed baseline** migration for the
-current schema:
-
-- `0000_baseline.sql` — the complete final schema (all tables, indexes,
-  constraints and sequences) as one SQL file.
-- `meta/_journal.json` — one journal entry (`0000_baseline`).
-- `meta/0000_snapshot.json` — the drizzle-kit schema snapshot the
-  baseline was generated from.
-
-The original incremental migrations (`0000_regular_wendigo` …
-`0014_item_lookups_rates`) are preserved for reference in
-[`../drizzle-archive/`](../drizzle-archive/). They are **not** executed
-any more — drizzle-kit only reads the journal in `meta/`.
-
-## Applying migrations
-
-Migrations run per tenant database (one database per customer):
-
-```bash
-DATABASE_URL=<tenant-db-url> npx drizzle-kit migrate
+Windows PowerShell:
+```powershell
+$env:DATABASE_URL = "<direct target database connection string>"
+npm ci
+npm run db:migrate
 ```
 
-- **Brand-new database:** the baseline applies once and builds the full
-  current schema. (Verified equivalent to the old 15-migration chain:
-  identical tables, columns and indexes.)
-- **Existing database** (already migrated through the old `0014` chain):
-  nothing happens. The baseline journal entry keeps the original
-  `0000` timestamp (`when: 1791281596702`), and drizzle-kit only applies
-  entries newer than the database's last applied migration — so
-  already-migrated databases skip the baseline safely. Do **not** reset
-  or delete their `__drizzle_migrations` history.
+The guarded runner examines the Drizzle migration history hashes, holds a database lock, and:
+- Fresh empty database: applies the baseline and current incremental files.
+- Legacy database with the known archived journal: applies missing archive steps, then current increments.
+- Already-baselined database: applies current incremental steps only.
+- Unknown, manually applied, divergent or incomplete metadata: refuses to apply any schema changes. Investigate in a restored test copy first. Never reset migration history blindly.
 
-## Making future schema changes
+Before deployment, run the migration on each isolated tenant DB. Application code expects new auth_sessions, auth_login_attempts and attachments tables. Existing unscoped account rows and historic incorrect references must be reconciled with an accountant before production. New accounts use a company-specific code uniqueness constraint.
 
-Never edit `0000_baseline.sql` in place for new changes. Change
-`src/db/schema.ts`, then generate the next incremental migration:
-
-```bash
-DATABASE_URL=<any-tenant-db-url> npx drizzle-kit generate --name <change-name>
+Provision a fresh real tenant explicitly (one distinct admin and cashier password per tenant, no fictitious opening balances):
+```powershell
+npm run db:provision -- default
 ```
+For an isolated demo deployment, explicitly set SEED_DEMO_DATA=true and SEED_DEMO_TENANTS=default (or the exact dedicated test slug); provide distinct >=12-character seed passwords, run migrations then visit /default/login. Never enable this on a live tenant. Demo setup is opt-in only; no automatic changes to existing tenants.
 
-This adds `0001_<change-name>.sql` plus a new snapshot here. Such
-entries carry a fresh timestamp, so they apply to **both** fresh
-databases (baseline → 0001) and existing databases (0014 history → 0001).
+Use a private Blob store for Vercel attachments. Existing legacy attachment files are left untouched but shared legacy URLs intentionally stop serving them; identify ownership before migration. Server upload limit on Vercel is 4 MB; Windows local mode supports 25 MB. Larger direct-to-Blob client uploads need a separate authorized upload-token workflow.

@@ -1,8 +1,9 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { items, stockLedger, companies } from "@/db/schema";
-import { eq, ilike, or, and } from "drizzle-orm";
-import {  } from "@/lib/auth";
+import { eq, ilike, or, and, sql } from "drizzle-orm";
 import { enterTenant, requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
@@ -16,22 +17,19 @@ export const dynamic = "force-dynamic";
 export async function stockMap(scopeUser?: ScopedUser): Promise<Record<number, { stock: number; sold30: number; soldTotal: number }>> {
   const itemScope = scopeUser ? scopedWhere(scopeUser, items.companyId, items.branchId, { allowCompanyWide: true }) : undefined;
   const moveScope = scopeUser ? scopedWhere(scopeUser, stockLedger.companyId, stockLedger.branchId, { branchOperational: true }) : undefined;
-  const all = await db.select().from(items).where(itemScope);
-  const moves = await db.select().from(stockLedger).where(moveScope);
-  const map: Record<number, { stock: number; sold30: number; soldTotal: number }> = {};
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - 30);
-  for (const it of all) map[it.id] = { stock: num(it.openingStock), sold30: 0, soldTotal: 0 };
-  for (const m of moves) {
-    if (!m.itemId || !map[m.itemId]) continue;
-    // Damaged / broken sales returns never rejoin saleable stock
-    const isLossReturn = m.docType === "SRET" && (m.returnCondition === "damaged" || m.returnCondition === "broken");
-    map[m.itemId].stock += isLossReturn ? 0 : num(m.qtyIn) - num(m.qtyOut);
-    if (num(m.qtyOut) > 0 && (m.docType === "SINV" || m.docType === "POS" || m.docType === "SO")) {
-      map[m.itemId].soldTotal += num(m.qtyOut);
-      if (new Date(String(m.date)) >= cutoff) map[m.itemId].sold30 += num(m.qtyOut);
-    }
-  }
+  const [all,moves]= await Promise.all([
+    db.select({id:items.id,opening:items.openingStock}).from(items).where(itemScope),
+    db.select({id:stockLedger.itemId,
+      net:sql<string>`coalesce(sum(case when ${stockLedger.docType}='SRET' and ${stockLedger.returnCondition} in ('damaged','broken') then 0 else ${stockLedger.qtyIn}-${stockLedger.qtyOut} end),0)`,
+      sold:sql<string>`coalesce(sum(case when ${stockLedger.docType} in ('SINV','POS','SO') then ${stockLedger.qtyOut} else 0 end),0)`,
+      recent:sql<string>`coalesce(sum(case when ${stockLedger.docType} in ('SINV','POS','SO') and ${stockLedger.date} >= ${cutoff.toISOString().slice(0,10)} then ${stockLedger.qtyOut} else 0 end),0)`
+    }).from(stockLedger).where(moveScope).groupBy(stockLedger.itemId)
+  ]);
+  const map:Record<number,{stock:number;sold30:number;soldTotal:number}>={};
+  for(const it of all)map[it.id]={stock:num(it.opening),sold30:0,soldTotal:0};
+  for(const m of moves)if(m.id&&map[m.id]){map[m.id].stock+=num(m.net);map[m.id].sold30=num(m.recent);map[m.id].soldTotal=num(m.sold);}
   return map;
 }
 
@@ -83,7 +81,7 @@ async function resolveItemLookups(p: Record<string, unknown>, companyId: number 
   return out;
 }
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const gate = enterTenant(tenant);
   if (gate) return gate;
@@ -93,10 +91,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   if (!publicMode) {
     const auth = await requireTenantUser(tenant);
     if ("response" in auth) return auth.response;
+    if (!(await permitted(auth.user, ["items", "sales", "pos", "purchases", "quotations", "sales_orders", "purchase_orders", "returns", "stock", "stock_adjustments"]))) return forbidden();
     scopeUser = auth.user as ScopedUser;
   } else {
     const co = await db.select().from(companies).where(eq(companies.isDefault, true)).limit(1);
-    if (co[0]) scopeUser = { id: 0, username: "storefront", fullName: "Storefront", role: "admin", companyId: co[0].id, branchId: null, allBranches: true };
+    if (!co[0]) return NextResponse.json({ items: [], categories: [] });
+    scopeUser = { id: 0, username: "storefront", fullName: "Storefront", role: "admin", companyId: co[0].id, branchId: null, allBranches: true };
   }
   await ensureSeed();
   const search = url.searchParams.get("search") ?? "";
@@ -106,7 +106,14 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   if (scope) conds.push(scope);
   if (search) conds.push(or(ilike(items.name, `%${search}%`), ilike(items.code, `%${search}%`), ilike(items.brand, `%${search}%`), ilike(items.barcode, `%${search}%`))!);
   if (category) conds.push(eq(items.category, category));
-  const rows = await db.select().from(items).where(conds.length ? and(...conds) : undefined).orderBy(items.name);
+  if (publicMode) conds.push(eq(items.active, true));
+  const where=conds.length?and(...conds):undefined;
+  const requested=url.searchParams.has("page")||url.searchParams.has("pageSize");
+  const page=Math.max(1,Math.min(100000,Number(url.searchParams.get("page"))||1));
+  const pageSize=Math.max(1,Math.min(200,Number(url.searchParams.get("pageSize"))||50));
+  const query=db.select().from(items).where(where).orderBy(items.name,items.id);
+  const rows=requested?await query.limit(pageSize).offset((page-1)*pageSize):await query;
+  const total=requested?Number((await db.select({n:sql<number>`count(*)`}).from(items).where(where))[0]?.n??0):rows.length;
   const sm = await stockMap(scopeUser);
   const out = rows.map((r) => {
     const stock = {
@@ -117,14 +124,15 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
     return publicMode ? toPublicCatalogItem(r, stock) : { ...r, ...stock };
   });
   const cats = [...new Set(rows.map((r) => r.category))];
-  return NextResponse.json({ items: out, categories: cats });
+  return NextResponse.json({items:out,categories:cats,total,page:requested?page:1,pageSize:requested?pageSize:rows.length});
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "items", "create"))) return forbidden();
   const body = await req.json();
   const p = body.item ?? body;
   let writeScope;
@@ -156,11 +164,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   }
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "items", "edit"))) return forbidden();
   const body = await req.json();
   const url = new URL(req.url);
   const id = Number(body.id ?? url.searchParams.get("id"));
@@ -195,11 +204,12 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ ok: true });
 }
 
-export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "items", "del"))) return forbidden();
   const url = new URL(req.url);
   const id = Number(url.searchParams.get("id"));
   const rowScope = scopedWhere(user as ScopedUser, items.companyId, items.branchId, { allowCompanyWide: true });
@@ -215,3 +225,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
   await audit(user.id, user.username, "delete", "items", String(id), {});
   return NextResponse.json({ ok: true });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);
+export const DELETE = tenantRoute(handleDELETE);

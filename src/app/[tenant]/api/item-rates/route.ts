@@ -1,3 +1,4 @@
+import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { items, itemRateHistory } from "@/db/schema";
@@ -66,7 +67,7 @@ function buildConds(su: ScopedUser, f: Filter) {
   return conds;
 }
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -111,7 +112,7 @@ async function requireEditor(user: Awaited<ReturnType<typeof getSessionUser>>) {
   return null;
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -198,3 +199,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     return NextResponse.json({ error: e instanceof Error ? e.message : "Rate update failed" }, { status: 400 });
   }
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);

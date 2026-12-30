@@ -1,8 +1,8 @@
 import { createHmac, scryptSync, randomBytes, timingSafeEqual } from "crypto";
 import { cookies, headers } from "next/headers";
-import { db, getCurrentTenantSlug } from "@/db";
-import { users, permissions } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { db, getCurrentTenantSlug, type DbExecutor } from "@/db";
+import { users, permissions, branches, companies, authSessions } from "@/db/schema";
+import { eq, and, gt, lt } from "drizzle-orm";
 
 const COOKIE = "erp_session";
 const SESSION_MAX_AGE = 86400;
@@ -73,12 +73,23 @@ function sign(payload: string): string {
   return createHmac("sha256", requiredSessionSecret()).update(payload).digest("hex");
 }
 
-export function encodeSession(u: SessionUser): string {
+type SessionToken = SessionUser & { sid: string; exp: number; stamp: string };
+function fingerprint(hash: string, role: string, updatedAt: Date) {
+  return sign(JSON.stringify([hash, role, updatedAt.toISOString()]));
+}
+export async function issueSession(u: SessionUser, passwordHash: string, updatedAt: Date): Promise<string> {
+  const sid = randomBytes(32).toString("hex");
+  const exp = Math.floor(Date.now()/1000) + SESSION_MAX_AGE;
+  await db.delete(authSessions).where(lt(authSessions.expiresAt, new Date()));
+  await db.insert(authSessions).values({id:sid, userId:u.id, expiresAt:new Date(exp*1000)});
+  return encodeSession({...u,sid,exp,stamp:fingerprint(passwordHash,u.role,updatedAt)});
+}
+export function encodeSession(u: SessionToken): string {
   const payload = Buffer.from(JSON.stringify(u)).toString("base64url");
   return `${payload}.${sign(payload)}`;
 }
 
-export function decodeSession(token: string | undefined | null): SessionUser | null {
+export function decodeSession(token: string | undefined | null): SessionToken | null {
   if (!token) return null;
   const [payload, sig] = token.split(".");
   if (!payload || !sig) return null;
@@ -87,7 +98,11 @@ export function decodeSession(token: string | undefined | null): SessionUser | n
     const a = Buffer.from(sig, "utf8");
     const b = Buffer.from(expected, "utf8");
     if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-    return JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as SessionToken;
+    if (!decoded || !Number.isInteger(decoded.id) || typeof decoded.tenant !== "string" ||
+        typeof decoded.sid !== "string" || !/^[a-f0-9]{64}$/.test(decoded.sid) ||
+        !Number.isInteger(decoded.exp) || decoded.exp <= Math.floor(Date.now()/1000) || typeof decoded.stamp !== "string") return null;
+    return decoded;
   } catch {
     return null;
   }
@@ -137,11 +152,24 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   for (const value of await getSessionCookieValues()) {
     const decoded = decodeSession(value);
     if (!decoded || decoded.tenant !== currentTenant) continue;
-    const rows = await db.select({ active: users.active, role: users.role }).from(users)
-      .where(and(eq(users.id, decoded.id), eq(users.active, true))).limit(1);
-    if (rows[0]) return { ...decoded, role: rows[0].role };
+    const row = (await db.select({id:users.id, username:users.username, fullName:users.fullName, picture:users.picture, role:users.role, passwordHash:users.passwordHash, companyId:users.companyId, branchId:users.branchId, updatedAt:users.updatedAt}).from(users)
+      .innerJoin(authSessions,and(eq(authSessions.userId,users.id),eq(authSessions.id,decoded.sid),gt(authSessions.expiresAt,new Date())))
+      .where(and(eq(users.id, decoded.id), eq(users.active, true))).limit(1))[0];
+    if (!row || fingerprint(row.passwordHash,row.role,row.updatedAt) !== decoded.stamp || !decoded.companyId) continue;
+    if (row.role !== "admin" && (row.companyId !== decoded.companyId || row.branchId == null || row.branchId !== decoded.branchId)) continue;
+    if (!(await db.select({id:companies.id}).from(companies).where(eq(companies.id,decoded.companyId)).limit(1))[0]) continue;
+    if (decoded.branchId != null && !(await db.select({id: branches.id}).from(branches).where(and(eq(branches.id, decoded.branchId),eq(branches.companyId,decoded.companyId),eq(branches.active,true))).limit(1))[0]) continue;
+    return {tenant:decoded.tenant,id:row.id,username:row.username,fullName:row.fullName,picture:row.picture,role:row.role,companyId:decoded.companyId,branchId:decoded.branchId,companyName:decoded.companyName,branchName:decoded.branchName,allBranches:row.role==="admin"&&decoded.branchId==null};
   }
   return null;
+}
+
+export async function revokeCurrentSession(): Promise<void> {
+  const tenant=getCurrentTenantSlug();
+  for (const raw of await getSessionCookieValues()) {
+    const token=decodeSession(raw);
+    if(token?.tenant===tenant) await db.delete(authSessions).where(and(eq(authSessions.id,token.sid),eq(authSessions.userId,token.id)));
+  }
 }
 
 export async function requireSessionUser(): Promise<SessionUser> {
@@ -205,6 +233,9 @@ export const MENU_KEYS = [
   "integrity",
   "backup",
   "audit_log",
+  "stock_adjustments", "customer_receipts", "vendor_payments", "recovery",
+  "party_ledger", "general_ledger", "cash_flow", "funds_flow", "account_notes",
+  "order_fulfilment", "commission", "payment_promises", "cities", "branches", "attachments",
 ] as const;
 
 export async function getUserPermissions(userId: number) {
@@ -218,9 +249,9 @@ export async function getUserPermissions(userId: number) {
   return map;
 }
 
-export async function can(user: SessionUser, menuKey: string, action: "view" | "create" | "edit" | "del" = "view"): Promise<boolean> {
+export async function can(user: SessionUser, menuKey: string, action: "view" | "create" | "edit" | "del" = "view", executor:DbExecutor=db): Promise<boolean> {
   if (user.role === "admin") return true;
-  const rows = await db
+  const rows = await executor
     .select()
     .from(permissions)
     .where(and(eq(permissions.userId, user.id), eq(permissions.menuKey, menuKey)));

@@ -1,16 +1,17 @@
+import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { users, companies, branches } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
-import { verifyLoginPassword, encodeSession, sessionCookie, clearSessionCookie, legacyClearSessionCookie, getSessionUser, getUserPermissions } from "@/lib/auth";
+import { verifyLoginPassword, issueSession, revokeCurrentSession, sessionCookie, clearSessionCookie, legacyClearSessionCookie, getSessionUser, getUserPermissions } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
-import { clearLoginFailures, loginRateLimit, recordLoginFailure } from "@/lib/rate-limit";
+import { clearDurableLoginAttempts, reserveLoginAttempt } from "@/lib/rate-limit";
 import { enterTenant } from "@/lib/tenant";
 import { normalizeSlug as normalizeTenantSlug } from "@/lib/tenant-catalog";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant: rawTenant } = await ctx.params;
   const tenant = normalizeTenantSlug(rawTenant);
   const gate = enterTenant(tenant);
@@ -56,7 +57,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant: rawTenant } = await ctx.params;
   const tenant = normalizeTenantSlug(rawTenant);
   const gate = enterTenant(tenant);
@@ -71,6 +72,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   }
   const body = await req.json().catch(() => ({}));
   if (body.action === "logout") {
+    await revokeCurrentSession();
     const res = NextResponse.json({ ok: true });
     res.headers.set("Set-Cookie", clearSessionCookie(tenant));
     res.headers.append("Set-Cookie", legacyClearSessionCookie());
@@ -78,9 +80,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   }
 
   const { username, password } = body as { username?: string; password?: string };
-  if (!username || !password) return NextResponse.json({ error: "Username and password required" }, { status: 400 });
+  if (typeof username !== "string" || typeof password !== "string" || !username.trim() || !password || username.length > 60 || password.length > 1024) return NextResponse.json({ error: "Username and password required" }, { status: 400 });
   const loginKey = `${tenant}:${username.trim().toLowerCase().slice(0, 60)}`;
-  const limit = loginRateLimit(loginKey);
+  const limit = await reserveLoginAttempt(loginKey);
   if (!limit.allowed) {
     return NextResponse.json(
       { error: "Too many failed login attempts. Try again later." },
@@ -92,7 +94,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   const u = rows[0];
   const passwordValid = verifyLoginPassword(password, u?.active ? u.passwordHash : undefined);
   if (!u || !u.active || !passwordValid) {
-    recordLoginFailure(loginKey);
     return NextResponse.json({ error: "Invalid username or password" }, { status: 401 });
   }
 
@@ -123,10 +124,13 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     branchName: branch?.name ?? null,
     allBranches: u.role === "admin" && selectedBranchId === null,
   };
-  clearLoginFailures(loginKey);
+  await clearDurableLoginAttempts(loginKey);
   const res = NextResponse.json({ ok: true, user: session });
-  res.headers.set("Set-Cookie", sessionCookie(encodeSession(session), tenant));
+  res.headers.set("Set-Cookie", sessionCookie(await issueSession(session, u.passwordHash, u.updatedAt), tenant));
   // Drop any pre-tenancy Path=/ cookie so it can never shadow this tenant's.
   res.headers.append("Set-Cookie", legacyClearSessionCookie());
   return res;
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);

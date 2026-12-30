@@ -1,18 +1,20 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { taxSettings, documents } from "@/db/schema";
-import { eq, sql } from "drizzle-orm";
-import {  } from "@/lib/auth";
+import { eq, sql, and } from "drizzle-orm";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
 import { getTaxSettings, aitRateFor, type AitSection, type FilerStatus } from "@/lib/tax";
+import { scopedWhere, type ScopedUser } from "@/lib/scope";
 import { audit } from "@/lib/posting";
 
 /* GET → { settings, summary? }  summary when ?month=YYYY-MM (or ?from&to) */
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -25,8 +27,10 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   const to = url.searchParams.get("to") ?? (month ? `${month}-31` : null);
 
   if (!from || !to) return NextResponse.json({ settings });
+  if (!(await permitted(user, "reports_tax"))) return forbidden();
 
-  const inRange = sql`${documents.date} >= ${from} and ${documents.date} <= ${to}`;
+  const scope = scopedWhere(user as ScopedUser, documents.companyId, documents.branchId, {branchOperational: true});
+  const inRange = and(scope, sql`${documents.date} >= ${from} and ${documents.date} <= ${to} and ${documents.status} != 'Cancelled'`)!;
   const sum = async (types: string[], col: "salesTax" | "furtherTax" | "grandTotal" | "aitAmount" | "subtotal") => {
     const field = documents[col];
     const r = await db.select({ t: sql<string>`coalesce(sum(${field}),0)` }).from(documents)
@@ -79,7 +83,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
 }
 
 /* PUT → update settings (admin only) */
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -113,7 +117,7 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
 }
 
 /* POST { action: "rate", section, filer } → resolves current AIT rate (for invoice UIs) */
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -131,3 +135,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
 function r2(n: number) {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
+
+export const GET = tenantRoute(handleGET);
+export const PUT = tenantRoute(handlePUT);
+export const POST = tenantRoute(handlePOST);

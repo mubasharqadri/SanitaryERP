@@ -1,3 +1,7 @@
+import { validateReferences } from "@/lib/write-validation";
+import { validateVoucherLines } from "@/lib/financial-validation";
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { vouchers, voucherLines } from "@/db/schema";
@@ -11,11 +15,12 @@ import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, ["vouchers","customer_receipts","vendor_payments","cheque_clearance"]))) return forbidden();
   await ensureSeed();
   const url = new URL(req.url);
   const id = url.searchParams.get("id");
@@ -31,7 +36,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ vouchers: rows });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -52,12 +57,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     const actDate = String(body.date || todayISO()).slice(0, 10);
     const amt = round2(num(v.chequeAmount) || settlementAmount(v));
     const flowIn = v.flow !== "out";
+    const discount = round2(num(v.earlyDiscount)+num(v.discount));
+    const restored = round2(amt+discount);
     const outcome = await db.transaction(async (tx) => {
-      const bankId = await accountIdByCode("1002", tx);
-      const handId = await accountIdByCode("1110", tx);
-      const issuedId = await accountIdByCode("1115", tx);
-      const recvId = await accountIdByCode("1100", tx);
-      const payId = await accountIdByCode("2001", tx);
+      const locked=(await tx.select({status:vouchers.chequeStatus, posted:vouchers.status}).from(vouchers).where(and(eq(vouchers.id,vId),scope)).for("update").limit(1))[0];
+      if (!locked || locked.status !== "pending" || locked.posted !== "Posted") throw new Error("Cheque is no longer pending");
+      const bankId = await accountIdByCode("1002", tx, v.companyId);
+      const handId = await accountIdByCode("1110", tx, v.companyId);
+      const issuedId = await accountIdByCode("1115", tx, v.companyId);
+      const recvId = await accountIdByCode("1100", tx, v.companyId);
+      const payId = await accountIdByCode("2001", tx, v.companyId);
       const missing = [["1002 Bank", bankId], ["1110 Cheques in Hand", handId], ["1115 Cheques Issued", issuedId]].filter(([, x]) => !x).map(([n]) => n);
       if (missing.length) throw new Error(`Missing system account(s): ${missing.join(", ")} — apply migration 0011`);
       const jNo = await nextVoucherNo("JV", actDate, tx);
@@ -65,13 +74,18 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
         voucherType: "JV", voucherNo: jNo, date: actDate,
         narration: isClear ? `Cheque ${v.chequeNo ?? ""} cleared against ${v.voucherNo}` : `Cheque ${v.chequeNo ?? ""} dishonoured (bounce) — ${v.voucherNo}`,
         partyId: v.partyId, companyId: v.companyId, branchId: v.branchId, createdBy: user.id,
-        totalDebit: String(amt), totalCredit: String(amt),
+        totalDebit: String(isClear ? amt : restored), totalCredit: String(isClear ? amt : restored),
       }).returning();
       const L: Array<{ accountId: number; debit: number; credit: number; narration: string; partyId?: number | null }> = [];
       if (isClear && flowIn) { L.push({ accountId: bankId!, debit: amt, credit: 0, narration: "Cheque cleared into bank" }, { accountId: handId!, debit: 0, credit: amt, narration: "Cheques in hand relieved" }); }
       else if (isClear && !flowIn) { L.push({ accountId: issuedId!, debit: amt, credit: 0, narration: "Issued cheque presented" }, { accountId: bankId!, debit: 0, credit: amt, narration: "Bank paid" }); }
-      else if (!isClear && flowIn) { if (!recvId) throw new Error("Missing system account: 1100 Accounts Receivable"); L.push({ accountId: recvId, debit: amt, credit: 0, narration: "Receivable restored (cheque dishonoured)", partyId: v.partyId }, { accountId: handId!, debit: 0, credit: amt, narration: "Cheque reversed" }); }
-      else { if (!payId) throw new Error("Missing system account: 2001 Accounts Payable"); L.push({ accountId: issuedId!, debit: amt, credit: 0, narration: "Issued cheque reversed" }, { accountId: payId, debit: 0, credit: amt, narration: "Payable restored (cheque dishonoured)", partyId: v.partyId }); }
+      else if (!isClear && flowIn) { if (!recvId) throw new Error("Missing system account: 1100 Accounts Receivable"); L.push({ accountId: recvId, debit: restored, credit: 0, narration: "Receivable restored (cheque dishonoured)", partyId: v.partyId }, { accountId: handId!, debit: 0, credit: amt, narration: "Cheque reversed" }); }
+      else { if (!payId) throw new Error("Missing system account: 2001 Accounts Payable"); L.push({ accountId: issuedId!, debit: amt, credit: 0, narration: "Issued cheque reversed" }, { accountId: payId, debit: 0, credit: restored, narration: "Payable restored (cheque dishonoured)", partyId: v.partyId }); }
+      if (!isClear && discount>0) {
+        const discountId=await accountIdByCode(flowIn?"4100":"4300",tx,v.companyId);
+        if (!discountId) throw new Error("Missing discount account for cheque reversal");
+        L.push({accountId:discountId,debit:flowIn?0:discount,credit:flowIn?discount:0,narration:"Reverse discount on dishonoured cheque"});
+      }
       await tx.insert(voucherLines).values(L.map((l) => ({ voucherId: jv[0].id, accountId: l.accountId, debit: String(l.debit), credit: String(l.credit), narration: l.narration, partyId: l.partyId ?? null })));
       await tx.update(vouchers).set({
         chequeStatus: isClear ? "cleared" : "bounced",
@@ -87,26 +101,26 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     const fresh = await db.select().from(vouchers).where(eq(vouchers.id, vId)).limit(1);
     return NextResponse.json({ ok: true, clearingVoucherNo: outcome, voucher: fresh[0] });
   }
+  if (!(await permitted(user, "vouchers", "create"))) return forbidden();
   const h = body.header ?? {};
   const lines = (body.lines ?? []) as Array<{ accountId: number; debit?: number; credit?: number; narration?: string; partyId?: number | null; analyticalDistribution?: string; chequeNo?: string; chequeDate?: string }>;
-  if (lines.length < 2) return NextResponse.json({ error: "A voucher needs at least 2 lines" }, { status: 400 });
-  let td = 0, tc = 0;
-  for (const l of lines) { td += num(l.debit); tc += num(l.credit); }
-  td = round2(td); tc = round2(tc);
-  if (Math.abs(td - tc) > 0.01) return NextResponse.json({ error: `Voucher not balanced: Dr ${td} ≠ Cr ${tc}` }, { status: 400 });
-  if (td <= 0) return NextResponse.json({ error: "Voucher total must be greater than zero" }, { status: 400 });
+  let td:number,tc:number;
+  try { ({td,tc}=validateVoucherLines(lines)); }
+  catch(e) { return NextResponse.json({error:e instanceof Error?e.message:"Invalid voucher"},{status:400}); }
   const vType = String(h.voucherType || "JV");
   const date = String(h.date || todayISO());
   let writeScope;
   try { writeScope = await resolveWriteScope(user as ScopedUser, h.companyId ? Number(h.companyId) : undefined, h.branchId ? Number(h.branchId) : undefined); }
   catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch" }, { status: 400 }); }
 
+  try{await validateReferences(writeScope,{accountIds:lines.map(l=>l.accountId),partyIds:[h.partyId,...lines.map(l=>l.partyId)]});}
+  catch(e){return NextResponse.json({error:e instanceof Error?e.message:"Invalid references"},{status:400});}
   const voucher = await db.transaction(async (tx) => {
     const vNo = await nextVoucherNo(vType, date, tx);
     const vRows = await tx.insert(vouchers).values({
       voucherType: vType, voucherNo: vNo, date, narration: h.narration || null,
       partyId: h.partyId ? Number(h.partyId) : null,
-      documentId: h.documentId ? Number(h.documentId) : null,
+      documentId: null,
       companyId: writeScope.companyId, branchId: writeScope.branchId,
       currencyId: h.currencyId ? Number(h.currencyId) : null,
       createdBy: user.id, totalDebit: String(td), totalCredit: String(tc),
@@ -131,11 +145,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   return NextResponse.json({ voucher });
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "vouchers", "edit"))) return forbidden();
   await ensureSeed();
   const body = await req.json();
   const url = new URL(req.url);
@@ -145,6 +160,7 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   const vRows = await db.select().from(vouchers).where(and(eq(vouchers.id, id), voucherScope)).limit(1);
   if (!vRows[0]) return NextResponse.json({ error: "Voucher not found in your selected company/branch" }, { status: 404 });
 
+  if (vRows[0].documentId || vRows[0].chequeStatus || vRows[0].flow) return NextResponse.json({error:"Linked or settlement voucher must be reversed through its original workflow."},{status:409});
   if (body.action === "cancel") {
     await db.transaction(async (tx) => {
       await tx.update(vouchers).set({ status: "Cancelled", narration: `CANCELLED - ${vRows[0].narration ?? ""}` }).where(eq(vouchers.id, id));
@@ -155,13 +171,13 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
 
   const h = body.header ?? {};
   const lines = (body.lines ?? []) as Array<{ accountId: number; debit?: number; credit?: number; narration?: string; partyId?: number | null; analyticalDistribution?: string; chequeNo?: string; chequeDate?: string }>;
-  if (lines.length < 2) return NextResponse.json({ error: "A voucher needs at least 2 lines" }, { status: 400 });
-  let td = 0, tc = 0;
-  for (const l of lines) { td += num(l.debit); tc += num(l.credit); }
-  td = round2(td); tc = round2(tc);
-  if (Math.abs(td - tc) > 0.01) return NextResponse.json({ error: `Voucher not balanced: Dr ${td} ≠ Cr ${tc}` }, { status: 400 });
-  if (td <= 0) return NextResponse.json({ error: "Voucher total must be greater than zero" }, { status: 400 });
+  let td:number,tc:number;
+  try { ({td,tc}=validateVoucherLines(lines)); }
+  catch(e) { return NextResponse.json({error:e instanceof Error?e.message:"Invalid voucher"},{status:400}); }
 
+  const ownScope={companyId:vRows[0].companyId!,branchId:vRows[0].branchId!};
+  try{await validateReferences(ownScope,{accountIds:lines.map(l=>l.accountId),partyIds:[h.partyId,...lines.map(l=>l.partyId)]});}
+  catch(e){return NextResponse.json({error:e instanceof Error?e.message:"Invalid references"},{status:400});}
   await db.transaction(async (tx) => {
     await tx.delete(voucherLines).where(eq(voucherLines.voucherId, id));
     await tx.update(vouchers).set({
@@ -193,16 +209,18 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ ok: true });
 }
 
-export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "vouchers", "del"))) return forbidden();
   const url = new URL(req.url);
   const id = Number(url.searchParams.get("id"));
   const scope = scopedWhere(user as ScopedUser, vouchers.companyId, vouchers.branchId, { branchOperational: true });
-  const existing = await db.select({ id: vouchers.id }).from(vouchers).where(and(eq(vouchers.id, id), scope)).limit(1);
+  const existing = await db.select({ id: vouchers.id, documentId:vouchers.documentId, chequeStatus:vouchers.chequeStatus, flow:vouchers.flow }).from(vouchers).where(and(eq(vouchers.id, id), scope)).limit(1);
   if (!existing[0]) return NextResponse.json({ error: "Voucher not found in your selected company/branch" }, { status: 404 });
+  if (existing[0].documentId || existing[0].chequeStatus || existing[0].flow) return NextResponse.json({error:"Linked or settlement voucher must be reversed through its original workflow."},{status:409});
   await db.transaction(async (tx) => {
     await tx.delete(voucherLines).where(eq(voucherLines.voucherId, id));
     await tx.delete(vouchers).where(and(eq(vouchers.id, id), scope));
@@ -210,3 +228,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
   });
   return NextResponse.json({ ok: true });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);
+export const DELETE = tenantRoute(handleDELETE);

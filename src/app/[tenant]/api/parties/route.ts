@@ -1,8 +1,9 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { parties, partySites, documents, vouchers } from "@/db/schema";
-import { eq, and, ilike, or, desc, sql } from "drizzle-orm";
-import {  } from "@/lib/auth";
+import { eq, and, ilike, or, desc, sql, inArray } from "drizzle-orm";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
@@ -33,7 +34,7 @@ async function balances(partyId: number, type: string, user: ScopedUser) {
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -41,9 +42,13 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   await ensureSeed();
   const url = new URL(req.url);
   const type = url.searchParams.get("type") ?? undefined;
+  const allowedTypes: string[] = [];
+  if (await permitted(user, ["customers","sales","pos","customer_receipts","party_ledger","vouchers"])) allowedTypes.push("customer");
+  if (await permitted(user, ["vendors","purchases","vendor_payments","party_ledger","vouchers"])) allowedTypes.push("vendor");
+  if (!allowedTypes.length || (type && !allowedTypes.includes(type))) return forbidden();
   const search = url.searchParams.get("search") ?? "";
   const id = url.searchParams.get("id");
-  const scoped = scopedWhere(user as ScopedUser, parties.companyId, parties.branchId, { allowCompanyWide: true });
+  const scoped = and(scopedWhere(user as ScopedUser, parties.companyId, parties.branchId, { allowCompanyWide: true }), inArray(parties.type, allowedTypes));
   if (id) {
     const rows = await db.select().from(parties).where(and(eq(parties.id, Number(id)), scoped));
     const p = rows[0];
@@ -103,7 +108,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ parties: out });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -112,14 +117,20 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   if (body.action === "site") {
     const { partyId, ...site } = body.site;
     const ps = scopedWhere(user as ScopedUser, parties.companyId, parties.branchId, { allowCompanyWide: true });
-    const owner = await db.select({ id: parties.id }).from(parties).where(and(eq(parties.id, Number(partyId)), ps)).limit(1);
+    const owner = await db.select({ id: parties.id, type: parties.type }).from(parties).where(and(eq(parties.id, Number(partyId)), ps)).limit(1);
     if (!owner[0]) return NextResponse.json({ error: "Party not found in your selected company/branch" }, { status: 404 });
+    if (!(await permitted(user, owner[0].type === "vendor" ? "vendors" : "customers", "edit"))) return forbidden();
     const partyScope = scopedWhere(user as ScopedUser, parties.companyId, parties.branchId, { allowCompanyWide: true });
     const parent = await db.select({ id: parties.id }).from(parties).where(and(eq(parties.id, Number(partyId)), partyScope)).limit(1);
     if (!parent[0]) return NextResponse.json({ error: "Party not found in your selected company/branch" }, { status: 404 });
     const rows = await db.insert(partySites).values({ partyId: Number(partyId), ...site, creditLimit: String(site.creditLimit ?? 0) }).returning();
     await audit(user.id, user.username, "create", "party_sites", String(rows[0].id), rows[0]);
     return NextResponse.json({ site: rows[0] });
+  }
+  if (body.action === "site-delete" || body.action === "site-toggle") {
+    const siteScope = scopedWhere(user as ScopedUser, parties.companyId, parties.branchId, {allowCompanyWide:true});
+    const owner = (await db.select({type:parties.type}).from(partySites).innerJoin(parties, eq(partySites.partyId, parties.id)).where(and(eq(partySites.id, Number(body.siteId)), siteScope)).limit(1))[0];
+    if (!owner || !(await permitted(user, owner.type === "vendor" ? "vendors" : "customers", body.action === "site-delete" ? "del" : "edit"))) return forbidden();
   }
   if (body.action === "site-delete") {
     await db.delete(partySites).where(eq(partySites.id, Number(body.siteId)));
@@ -133,6 +144,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     return NextResponse.json({ ok: true });
   }
   const p = body.party ?? body;
+  if (!["customer","vendor"].includes(p.type) || !(await permitted(user, p.type === "vendor" ? "vendors" : "customers", "create"))) return forbidden();
   let writeScope;
   try { writeScope = await resolveWriteScope(user as ScopedUser, p.companyId ? Number(p.companyId) : undefined, p.branchId ? Number(p.branchId) : undefined); }
   catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch" }, { status: 400 }); }
@@ -151,7 +163,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   return NextResponse.json({ party: rows[0] });
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -163,6 +175,7 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   const rowScope = scopedWhere(user as ScopedUser, parties.companyId, parties.branchId, { allowCompanyWide: true });
   const existing = await db.select().from(parties).where(and(eq(parties.id, id), rowScope)).limit(1);
   if (!existing[0]) return NextResponse.json({ error: "Party not found in your selected company/branch" }, { status: 404 });
+  if (!(await permitted(user, existing[0].type === "vendor" ? "vendors" : "customers", "edit"))) return forbidden();
   await db.update(parties).set({
     name: p.name, cnic: p.cnic, ntn: p.ntn, strn: p.strn, phone: p.phone, mobile: p.mobile,
     email: p.email, area: p.area, city: p.city,
@@ -179,7 +192,7 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ ok: true });
 }
 
-export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -187,7 +200,14 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
   const url = new URL(req.url);
   const id = Number(url.searchParams.get("id"));
   const rowScope = scopedWhere(user as ScopedUser, parties.companyId, parties.branchId, { allowCompanyWide: true });
+  const existing = (await db.select({type:parties.type}).from(parties).where(and(eq(parties.id,id),rowScope)).limit(1))[0];
+  if (!existing || !(await permitted(user, existing.type === "vendor" ? "vendors" : "customers", "del"))) return forbidden();
   await db.delete(parties).where(and(eq(parties.id, id), rowScope));
   await audit(user.id, user.username, "delete", "parties", String(id), {});
   return NextResponse.json({ ok: true });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);
+export const DELETE = tenantRoute(handleDELETE);

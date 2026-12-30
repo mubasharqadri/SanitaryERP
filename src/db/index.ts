@@ -27,6 +27,8 @@ type DbInstance = NodePgDatabase<Record<string, never>>;
 
 const tenantContext = new AsyncLocalStorage<{ tenant: string }>();
 
+export function runTenantContext<T>(tenant: string, callback: () => T): T { return tenantContext.run({ tenant }, callback); }
+
 export function enterTenantContext(tenant: string): void {
   tenantContext.enterWith({ tenant });
 }
