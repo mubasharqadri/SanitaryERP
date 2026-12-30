@@ -1,11 +1,18 @@
-import { db, getCurrentTenantSlug } from "@/db";
+import { db, getCurrentTenantSlug, type DbExecutor } from "@/db";
 import {
   companies, branches, currencies, users, permissions, salesmen, accounts,
-  warehouses, parties, partySites, items, letterheads, documents, vouchers, stockLedger, incentives,
-  taxSettings, fbrSettings, cities, areas,
+  warehouses, parties, partySites, items, letterheads, documents, documentLines, vouchers, voucherLines,
+  stockLedger, incentives, taxSettings, fbrSettings, cities, areas,
+  brands, categories, colors, units, sizes, designs, paymentPromises,
 } from "@/db/schema";
 import { PAK_CITIES, PAK_AREAS } from "@/lib/pakistan-geo";
 import { hashPassword } from "@/lib/auth";
+import { num } from "@/lib/utils";
+import { getTaxSettings } from "@/lib/tax";
+import {
+  nextDocNo, nextVoucherNo, computeTotals, postStock, postFinancialVoucher,
+  syncPurchaseRates, recordRateChange, accountIdByCode, audit, round2,
+} from "@/lib/posting";
 import { eq, sql, and, isNull, or } from "drizzle-orm";
 
 // Seeding is cached PER TENANT: each tenant has its own database, so a
@@ -20,6 +27,16 @@ export function ensureSeed(): Promise<void> {
       await runSeed();
       await ensureBranchSeed();
       await ensureTaxSeed();
+      // Opt-in demo dataset for fresh tenant databases (SEED_DEMO_DATA=true).
+      // A demo failure must never block tenant login — masters are already
+      // seeded above, so log and continue.
+      if (demoDataEnabled()) {
+        try {
+          await runDemoSeed();
+        } catch (e) {
+          console.error(`[seed] demo data failed for tenant "${tenant}" (login unaffected):`, e);
+        }
+      }
     })().catch((e) => {
       seededByTenant.delete(tenant);
       throw e;
@@ -250,4 +267,530 @@ async function runSeed() {
     headerText: "AWAMI ERP\nWholesale & Retail: Sanitary Ware, Tiles, Brass Fittings & Accessories\nMain G.T. Road, Gujranwala | 055-1234567 | info@awamierp.pk\nNTN: 1234567-8 | STRN: 3277876123456",
     footerText: "Thank you for your business! | Goods once sold will not be returned without receipt within 7 days.", isDefault: true,
   });
+}
+
+/* =====================================================================
+ * Demo dataset (OPT-IN) — SEED_DEMO_DATA=true
+ * ---------------------------------------------------------------------
+ * Loads a complete, ready-to-explore demo dataset into a FRESH tenant
+ * database: item lookups (brands/categories/colors/units/sizes/designs
+ * linked to the catalog items), purchase invoices with bilty/transport,
+ * sales invoices, POS cash/card sales, a quotation and a sales order,
+ * sales & purchase returns, a stock adjustment, customer/vendor
+ * receipts & payments, a pending-cheque receipt, expense/salary
+ * vouchers, payment promises and a manual rate revision.
+ *
+ * Safety properties:
+ *  - OFF by default (env-gated) so production tenants are never polluted.
+ *  - Refuses to run when the tenant already has any document.
+ *  - Idempotent: the document guard makes repeat calls no-ops.
+ *  - Every document is posted through the SAME engine as the API
+ *    (computeTotals → postStock → syncPurchaseRates →
+ *    postFinancialVoucher), so stock ledger, double-entry vouchers,
+ *    document sequences, AIT/tax legs and item rate history always
+ *    stay consistent with real transactions created from the UI.
+ *  - The whole dataset loads in ONE transaction (all or nothing);
+ *    ensureSeed catches and logs any failure without blocking login.
+ * ===================================================================== */
+
+const DEMO_STOCK_DIR: Record<string, "in" | "out" | "none"> = {
+  QUOT: "none", SO: "none", SINV: "out", POS: "out", PO: "none", PINV: "in", SRET: "in", PRET: "out", ADJ: "in",
+};
+const DEMO_SALES_SIDE = ["QUOT", "SO", "SINV", "POS", "SRET"];
+const DEMO_FBR_TYPES = ["SINV", "POS", "SRET"];
+
+export function demoDataEnabled(): boolean {
+  return ["1", "true", "yes"].includes(String(process.env.SEED_DEMO_DATA ?? "").trim().toLowerCase());
+}
+
+/** Date n days before today (negative n = future), as YYYY-MM-DD. */
+function demoDate(daysAgo: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+
+type DemoLineSpec = {
+  code: string; qty: number; rate: number;
+  discountPct?: number; returnCondition?: string; adjDirection?: "in" | "out";
+};
+
+type DemoDocSpec = {
+  docType: string; daysAgo: number; party?: string; salesman?: string;
+  lines: DemoLineSpec[];
+  paymentMode?: string; paidFull?: boolean; paidAmount?: number;
+  transport?: number; labor?: number; discountPct?: number; discountLumpsum?: number;
+  notes?: string; linkedInvoiceId?: number | null; validUntil?: string;
+  biltyNo?: string; biltyDate?: string; driverName?: string; driverPhone?: string;
+  status?: string;
+};
+
+type DemoVoucherLineSpec = {
+  accountCode: string; debit?: number; credit?: number;
+  narration: string; partyId?: number | null; chequeNo?: string; chequeDate?: string;
+};
+
+type DemoVoucherSpec = {
+  voucherType: string; daysAgo: number; party?: string; documentId?: number | null;
+  narration: string; lines: DemoVoucherLineSpec[];
+  cheque?: { no: string; date: string; amount: number };
+};
+
+async function runDemoSeed(): Promise<void> {
+  const comps = await db.select().from(companies);
+  const comp = comps.find((c) => c.isDefault) ?? comps[0];
+  if (!comp) return;
+
+  // Safety + idempotency: never inject demo transactions into a tenant
+  // that already has real documents (and never re-load twice).
+  const existingDocs = await db
+    .select({ id: documents.id })
+    .from(documents)
+    .where(eq(documents.companyId, comp.id))
+    .limit(1);
+  if (existingDocs.length) return;
+
+  const ho = (await db.select().from(branches)
+    .where(and(eq(branches.companyId, comp.id), eq(branches.code, "HO"))).limit(1))[0];
+  const admin = (await db.select().from(users).where(eq(users.username, "admin")).limit(1))[0];
+  const mainWh = (await db.select().from(warehouses)
+    .where(and(eq(warehouses.companyId, comp.id), eq(warehouses.code, "WH-01"))).limit(1))[0];
+  if (!ho || !admin || !mainWh) return;
+
+  // Tax configuration is read once (outside the transaction) exactly like
+  // the documents API does, so demo totals match live posting rules.
+  const tax = await getTaxSettings();
+
+  await db.transaction(async (tx) => {
+    const pkr = (await tx.select().from(currencies).where(eq(currencies.code, "PKR")).limit(1))[0]
+      ?? (await tx.select().from(currencies).limit(1))[0];
+    const currencyId = pkr?.id ?? null;
+
+    const itemRows = await tx.select().from(items).where(eq(items.companyId, comp.id));
+    const itemByCode = new Map(itemRows.map((i) => [i.code, i]));
+    const partyRows = await tx.select().from(parties).where(eq(parties.companyId, comp.id));
+    const partyByName = new Map(partyRows.map((p) => [p.name, p]));
+    const salesmanRows = await tx.select().from(salesmen).where(eq(salesmen.companyId, comp.id));
+    const salesmanByName = new Map(salesmanRows.map((s) => [s.name, s]));
+
+    /* ---- 1. Item lookup masters (brands, categories, colors, units,
+     *        sizes, designs) derived from the seeded catalog text, then
+     *        linked onto the items via their FK columns. ---- */
+    const lookupTables = [
+      { table: brands, field: "brand" as const, fk: "brandId" as const },
+      { table: categories, field: "category" as const, fk: "categoryId" as const },
+      { table: colors, field: "color" as const, fk: "colorId" as const },
+      { table: units, field: "unit" as const, fk: "unitId" as const },
+      { table: sizes, field: "size" as const, fk: "sizeId" as const },
+      { table: designs, field: "design" as const, fk: "designId" as const },
+    ];
+    const lookupIds = new Map<string, Map<string, number>>();
+    for (const lt of lookupTables) {
+      const names = [...new Set(itemRows.map((i) => (i[lt.field] ?? "").trim()).filter(Boolean))].sort();
+      if (names.length) {
+        await tx.insert(lt.table)
+          .values(names.map((name, idx) => ({ name, companyId: comp.id, branchId: null, sortOrder: idx })))
+          .onConflictDoNothing();
+      }
+      const rows = await tx.select().from(lt.table).where(eq(lt.table.companyId, comp.id));
+      lookupIds.set(lt.field, new Map(rows.map((r) => [r.name, r.id])));
+    }
+    for (const it of itemRows) {
+      const patch: Partial<Record<string, number | null>> = {};
+      for (const lt of lookupTables) {
+        const text = (it[lt.field] ?? "").trim();
+        const id = text ? lookupIds.get(lt.field)?.get(text) : undefined;
+        if (id) patch[lt.fk] = id;
+      }
+      if (Object.keys(patch).length) {
+        await tx.update(items).set(patch).where(eq(items.id, it.id));
+      }
+    }
+
+    /* ---- 2. Document factory — mirrors the documents API create flow
+     *        (tax computation, stock posting, purchase-rate sync,
+     *        financial voucher, audit) inside the demo transaction. ---- */
+    async function createDemoDoc(spec: DemoDocSpec) {
+      const docType = spec.docType;
+      const isAdj = docType === "ADJ";
+      const date = demoDate(spec.daysAgo);
+      const party = spec.party ? partyByName.get(spec.party) ?? null : null;
+
+      const rawLines = spec.lines.map((l) => {
+        const item = itemByCode.get(l.code);
+        return {
+          itemId: item?.id ?? null,
+          description: item?.name ?? l.code,
+          qty: l.qty,
+          unit: item?.unit ?? "PCS",
+          rate: l.rate,
+          discountPct: isAdj ? 0 : (l.discountPct ?? 0),
+          returnCondition: l.returnCondition ?? "normal",
+          adjDirection: l.adjDirection === "out" ? "out" : "in",
+          itemType: "goods" as const,
+          taxExempt: isAdj,
+          aitSection: isAdj ? "none" : undefined,
+        };
+      });
+
+      const totals = computeTotals(rawLines, {
+        discountPct: isAdj ? 0 : spec.discountPct,
+        discountLumpsum: isAdj ? 0 : spec.discountLumpsum,
+        defaultSalesTaxRate: num(tax.salesTaxRate),
+        buyerRegistered: !!party?.salesTaxRegistered,
+        chargeFurtherTax: tax.enableFurtherTax && DEMO_SALES_SIDE.includes(docType),
+        furtherTaxRate: num(tax.furtherTaxRate),
+        enableAit: tax.enableAit,
+        defaultAitSection: tax.defaultAitSection ?? "goods",
+        buyerFiler: party?.filerStatus ?? "non_filer",
+        aitGoodsFiler: tax.aitGoodsFiler, aitGoodsLate: tax.aitGoodsLate, aitGoodsNon: tax.aitGoodsNon,
+        aitServicesFiler: tax.aitServicesFiler, aitServicesLate: tax.aitServicesLate, aitServicesNon: tax.aitServicesNon,
+        aitContractFiler: tax.aitContractFiler, aitContractLate: tax.aitContractLate, aitContractNon: tax.aitContractNon,
+        transport: isAdj ? 0 : spec.transport,
+        labor: isAdj ? 0 : spec.labor,
+        allowNegativeGrand: isAdj,
+      });
+      const lines = totals.lines;
+      const paidAmount = isAdj ? 0 : spec.paidFull ? totals.grandTotal : (spec.paidAmount ?? 0);
+      const aitSection = (lines.some((l) => l.aitSection !== "none")
+        ? lines.find((l) => l.aitSection !== "none")!.aitSection : "none") as string;
+      const aitRate = totals.subtotal ? round2((totals.aitAmount / totals.subtotal) * 100) : 0;
+
+      const docNo = await nextDocNo(docType, date, tx);
+      const dRows = await tx.insert(documents).values({
+        docType, docNo, date,
+        partyId: party?.id ?? null,
+        warehouseId: mainWh.id,
+        salesmanId: isAdj ? null : (spec.salesman ? salesmanByName.get(spec.salesman)?.id ?? null : null),
+        currencyId, exchangeRate: "1",
+        subtotal: String(totals.subtotal),
+        discountPct: String(isAdj ? 0 : (spec.discountPct ?? 0)),
+        discountLumpsum: String(isAdj ? 0 : (spec.discountLumpsum ?? 0)),
+        salesTax: String(totals.salesTax),
+        salesTaxRate: String(isAdj ? 0 : num(tax.salesTaxRate)),
+        furtherTax: String(totals.furtherTax),
+        furtherTaxRate: String(totals.furtherTax > 0 ? num(tax.furtherTaxRate) : 0),
+        incomeTax: String(totals.aitAmount),
+        aitRate: String(aitRate), aitAmount: String(totals.aitAmount),
+        aitSection, buyerFilerStatus: party?.filerStatus ?? "non_filer",
+        transportCharges: String(isAdj ? 0 : (spec.transport ?? 0)),
+        laborCharges: String(isAdj ? 0 : (spec.labor ?? 0)),
+        grandTotal: String(totals.grandTotal),
+        paidAmount: String(paidAmount),
+        paymentMode: spec.paymentMode || "credit",
+        status: spec.status || (docType === "SO" || docType === "PO" ? "Open" : "Posted"),
+        fbrStatus: DEMO_FBR_TYPES.includes(docType) ? "not_synced" : "not_required",
+        validUntil: spec.validUntil || null,
+        notes: spec.notes || null,
+        biltyNo: spec.biltyNo || null,
+        biltyDate: spec.biltyDate || null,
+        driverName: spec.driverName || null,
+        driverPhone: spec.driverPhone || null,
+        linkedInvoiceId: spec.linkedInvoiceId ?? null,
+        companyId: comp.id, branchId: ho.id, createdBy: admin.id,
+      }).returning();
+      const doc = dRows[0];
+
+      for (const l of lines) {
+        await tx.insert(documentLines).values({
+          documentId: doc.id,
+          itemId: l.itemId ? Number(l.itemId) : null,
+          description: l.description || null,
+          qty: String(l.qty),
+          unit: l.unit || "PCS",
+          rate: String(l.rate),
+          discountPct: String(l.discountPct ?? 0),
+          discountAmt: String(l.discountAmt),
+          amount: String(l.amount),
+          adjDirection: l.adjDirection === "out" ? "out" : "in",
+          returnCondition: l.returnCondition || "normal",
+          itemType: l.itemType,
+          salesTaxRate: String(l.salesTaxRate),
+          salesTax: String(l.salesTax),
+          furtherTaxRate: String(l.furtherTaxRate),
+          furtherTax: String(l.furtherTax),
+          taxExempt: l.taxExempt,
+          aitSection: l.aitSection,
+          aitRate: String(l.aitRate),
+          aitAmount: String(l.aitAmount),
+        });
+      }
+
+      await postStock(
+        doc.id, docType, date, mainWh.id,
+        lines.map((l) => ({
+          itemId: l.itemId ? Number(l.itemId) : null,
+          qty: num(l.qty), rate: num(l.rate),
+          returnCondition: l.returnCondition || "normal",
+          adjDirection: l.adjDirection === "out" ? "out" : "in",
+        })),
+        DEMO_STOCK_DIR[docType] ?? "none",
+        `${docType} ${docNo}`, comp.id, ho.id, tx,
+      );
+      if (docType === "PINV") {
+        await syncPurchaseRates(tx, comp.id, ho.id, lines.map((l) => (l.itemId ? Number(l.itemId) : 0)), { id: admin.id, username: admin.username });
+      }
+      await postFinancialVoucher({
+        docId: doc.id, docType, docNo, date, partyId: doc.partyId,
+        grandTotal: totals.grandTotal, paidAmount, paymentMode: doc.paymentMode || "credit",
+        salesTax: totals.salesTax, furtherTax: totals.furtherTax, aitAmount: totals.aitAmount,
+        createdBy: admin.id, companyId: comp.id, branchId: ho.id, currencyId,
+      }, tx);
+      await audit(admin.id, admin.username, "create", "documents", String(doc.id),
+        { docType, docNo, grandTotal: totals.grandTotal, demo: true }, tx);
+      return doc;
+    }
+
+    /* ---- 3. Standalone voucher factory (receipts, payments, expenses,
+     *        pending-cheque receipt) — balanced double-entry. ---- */
+    async function createDemoVoucher(spec: DemoVoucherSpec) {
+      const date = demoDate(spec.daysAgo);
+      const partyId = spec.party ? partyByName.get(spec.party)?.id ?? null : null;
+      const totalDebit = round2(spec.lines.reduce((s, l) => s + (l.debit ?? 0), 0));
+      const totalCredit = round2(spec.lines.reduce((s, l) => s + (l.credit ?? 0), 0));
+      if (Math.abs(totalDebit - totalCredit) > 0.01 || totalDebit <= 0) {
+        throw new Error(`Demo voucher ${spec.voucherType} is not balanced (Dr ${totalDebit} / Cr ${totalCredit})`);
+      }
+      const voucherNo = await nextVoucherNo(spec.voucherType, date, tx);
+      const vRows = await tx.insert(vouchers).values({
+        voucherType: spec.voucherType, voucherNo, date, narration: spec.narration,
+        partyId, documentId: spec.documentId ?? null,
+        companyId: comp.id, branchId: ho.id, currencyId, createdBy: admin.id,
+        totalDebit: String(totalDebit), totalCredit: String(totalCredit),
+        chequeNo: spec.cheque?.no ?? null,
+        chequeDate: spec.cheque?.date ?? null,
+        chequeAmount: spec.cheque ? String(spec.cheque.amount) : null,
+        chequeStatus: spec.cheque ? "pending" : null,
+      }).returning();
+      const voucher = vRows[0];
+      for (const l of spec.lines) {
+        const accountId = await accountIdByCode(l.accountCode, tx);
+        if (!accountId) throw new Error(`Demo voucher ${voucherNo}: missing system account ${l.accountCode}`);
+        await tx.insert(voucherLines).values({
+          voucherId: voucher.id, accountId,
+          debit: String(l.debit ?? 0), credit: String(l.credit ?? 0),
+          narration: l.narration, partyId: l.partyId ?? partyId,
+          chequeNo: l.chequeNo || null, chequeDate: l.chequeDate || null,
+        });
+      }
+      await audit(admin.id, admin.username, "create", "vouchers", String(voucher.id),
+        { voucherType: spec.voucherType, voucherNo, total: totalDebit, demo: true }, tx);
+      return voucher;
+    }
+
+    /* ---- 4. The demo story (relative dates, so it always looks current):
+     *        stock up from three vendors, then sell, return, settle. ---- */
+    const pinvPak50 = await createDemoDoc({
+      docType: "PINV", daysAgo: 50, party: "Pak Ceramics (Pvt) Ltd", transport: 5000,
+      biltyNo: "BLT-8841", biltyDate: demoDate(50), driverName: "Muhammad Akram", driverPhone: "0300-7654321",
+      notes: "Demo purchase — floor tiles & basins with transport bilty",
+      lines: [
+        { code: "TIL-001", qty: 300, rate: 2120 },
+        { code: "SAN-002", qty: 15, rate: 6750 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "PINV", daysAgo: 42, party: "Lahore Brass Works",
+      notes: "Demo purchase — brass fittings restock",
+      lines: [
+        { code: "BRS-001", qty: 200, rate: 1150 },
+        { code: "BRS-002", qty: 40, rate: 4800 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "PINV", daysAgo: 35, party: "China Import - Guangzhou Li",
+      notes: "Demo import purchase — accessories & vanity units",
+      lines: [
+        { code: "ACC-001", qty: 300, rate: 320 },
+        { code: "ACC-003", qty: 10, rate: 3400 },
+        { code: "SAN-003", qty: 4, rate: 42000 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "PINV", daysAgo: 20, party: "Pak Ceramics (Pvt) Ltd",
+      notes: "Demo purchase — commodes & wall tiles",
+      lines: [
+        { code: "SAN-001", qty: 12, rate: 14500 },
+        { code: "TIL-002", qty: 250, rate: 1780 },
+      ],
+    });
+
+    await createDemoDoc({
+      docType: "QUOT", daysAgo: 28, party: "Royal Builders", salesman: "Rashid Mehmood",
+      validUntil: demoDate(-14),
+      notes: "Demo quotation — Citi Housing Site A material",
+      lines: [
+        { code: "SAN-001", qty: 10, rate: 18500 },
+        { code: "TIL-001", qty: 250, rate: 2890 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "SO", daysAgo: 21, party: "Royal Builders", salesman: "Rashid Mehmood",
+      notes: "Demo sales order — delivery in two lots against Site A challan",
+      lines: [
+        { code: "SAN-002", qty: 20, rate: 9200 },
+        { code: "BRS-002", qty: 15, rate: 6900 },
+      ],
+    });
+
+    const sinvHaji = await createDemoDoc({
+      docType: "SINV", daysAgo: 18, party: "Haji Traders", salesman: "Rashid Mehmood",
+      notes: "Demo credit sale to Haji Traders",
+      lines: [
+        { code: "SAN-002", qty: 6, rate: 9200 },
+        { code: "BRS-001", qty: 25, rate: 1650, discountPct: 2 },
+        { code: "TIL-001", qty: 120, rate: 2890 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "POS", daysAgo: 15, party: "Walk-in Customer",
+      paymentMode: "cash", paidFull: true,
+      notes: "Demo counter cash sale",
+      lines: [
+        { code: "SAN-001", qty: 1, rate: 18500 },
+        { code: "BRS-001", qty: 2, rate: 1650 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "SINV", daysAgo: 9, party: "City Sanitary Store", salesman: "Imran Khan",
+      notes: "Demo credit sale (further tax applies — unregistered buyer)",
+      lines: [
+        { code: "TIL-002", qty: 180, rate: 2450 },
+        { code: "ACC-002", qty: 30, rate: 1350 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "SRET", daysAgo: 7, party: "Haji Traders", salesman: "Rashid Mehmood",
+      linkedInvoiceId: sinvHaji.id,
+      notes: "Demo sales return — basin received damaged",
+      lines: [
+        { code: "SAN-002", qty: 1, rate: 9200, returnCondition: "damaged" },
+      ],
+    });
+    await createDemoDoc({
+      docType: "PRET", daysAgo: 5, party: "Pak Ceramics (Pvt) Ltd",
+      linkedInvoiceId: pinvPak50.id,
+      notes: "Demo purchase return — tiles short-delivered / broken lot",
+      lines: [
+        { code: "TIL-001", qty: 20, rate: 2120 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "POS", daysAgo: 3, party: "Online-Customer",
+      paymentMode: "card", paidFull: true, salesman: "Bilal Ahmed",
+      notes: "Demo online-store card sale",
+      lines: [
+        { code: "BRS-003", qty: 1, rate: 22800 },
+      ],
+    });
+    await createDemoDoc({
+      docType: "ADJ", daysAgo: 2,
+      notes: "Demo stock adjustment — showroom breakage out, godown recount in",
+      lines: [
+        { code: "BRS-002", qty: 2, rate: 4800, adjDirection: "out" },
+        { code: "ACC-001", qty: 10, rate: 320, adjDirection: "in" },
+      ],
+    });
+
+    /* ---- 5. Settlements, cheque, expenses, salaries, advance. ---- */
+    const hajiId = partyByName.get("Haji Traders")?.id ?? null;
+    const cityId = partyByName.get("City Sanitary Store")?.id ?? null;
+    const pakId = partyByName.get("Pak Ceramics (Pvt) Ltd")?.id ?? null;
+    const royalId = partyByName.get("Royal Builders")?.id ?? null;
+
+    const crvHaji = await createDemoVoucher({
+      voucherType: "CRV", daysAgo: 12, party: "Haji Traders", documentId: sinvHaji.id,
+      narration: `Demo cash receipt against ${sinvHaji.docNo}`,
+      lines: [
+        { accountCode: "1001", debit: 150000, narration: "Cash received from Haji Traders", partyId: hajiId },
+        { accountCode: "1100", credit: 150000, narration: "Receivable settled", partyId: hajiId },
+      ],
+    });
+    await createDemoVoucher({
+      voucherType: "CRV", daysAgo: 6, party: "City Sanitary Store",
+      narration: "Demo cheque received from City Sanitary Store (pending clearance)",
+      cheque: { no: "CHQ-55210", date: demoDate(6), amount: 75000 },
+      lines: [
+        { accountCode: "1110", debit: 75000, narration: "Cheque CHQ-55210 received — pending clearance", partyId: cityId, chequeNo: "CHQ-55210", chequeDate: demoDate(6) },
+        { accountCode: "1100", credit: 75000, narration: "Receivable settled on cheque receipt", partyId: cityId },
+      ],
+    });
+    await createDemoVoucher({
+      voucherType: "BRV", daysAgo: 4, party: "Royal Builders",
+      narration: "Demo bank advance received from Royal Builders",
+      lines: [
+        { accountCode: "1002", debit: 300000, narration: "Bank received — advance from Royal Builders", partyId: royalId },
+        { accountCode: "1100", credit: 300000, narration: "Advance adjusted against receivable", partyId: royalId },
+      ],
+    });
+    await createDemoVoucher({
+      voucherType: "CPV", daysAgo: 30, party: "Pak Ceramics (Pvt) Ltd", documentId: pinvPak50.id,
+      narration: `Demo bank payment against ${pinvPak50.docNo}`,
+      lines: [
+        { accountCode: "2001", debit: 200000, narration: "Payable settled — Pak Ceramics", partyId: pakId },
+        { accountCode: "1002", credit: 200000, narration: "Paid from Meezan bank account", partyId: pakId },
+      ],
+    });
+    await createDemoVoucher({
+      voucherType: "JV", daysAgo: 10,
+      narration: "Demo godown loading labor paid in cash",
+      lines: [
+        { accountCode: "5300", debit: 25000, narration: "Godown loading labor" },
+        { accountCode: "1001", credit: 25000, narration: "Cash paid to labor contractor" },
+      ],
+    });
+    await createDemoVoucher({
+      voucherType: "BPV", daysAgo: 1,
+      narration: "Demo monthly staff salaries paid from bank",
+      lines: [
+        { accountCode: "5400", debit: 180000, narration: "Staff salaries" },
+        { accountCode: "1002", credit: 180000, narration: "Salaries paid via bank" },
+      ],
+    });
+
+    /* ---- 6. Payment promises (waadas) + a manual sale-rate revision. ---- */
+    await tx.insert(paymentPromises).values([
+      {
+        partyId: hajiId, voucherId: crvHaji.id, direction: "receivable",
+        promisedDate: demoDate(-5), amount: "100000",
+        note: "Demo waada — Haji Traders balance payment for recent invoices",
+        status: "open", companyId: comp.id, branchId: ho.id, createdBy: admin.id,
+      },
+      {
+        partyId: royalId, direction: "receivable",
+        promisedDate: demoDate(-10), amount: "250000",
+        note: "Demo waada — Royal Builders advance commitment for Site A material",
+        status: "open", companyId: comp.id, branchId: ho.id, createdBy: admin.id,
+      },
+      {
+        partyId: pakId, direction: "payable",
+        promisedDate: demoDate(-3), amount: "180000",
+        note: "Demo waada — payment commitment to Pak Ceramics",
+        status: "open", companyId: comp.id, branchId: ho.id, createdBy: admin.id,
+      },
+    ]);
+
+    const slab = itemByCode.get("TIL-003");
+    if (slab) {
+      const oldRate = num(slab.salePrice);
+      const newRate = 9900;
+      await tx.update(items).set({ salePrice: String(newRate) }).where(eq(items.id, slab.id));
+      await recordRateChange(tx, {
+        itemId: slab.id, companyId: comp.id, branchId: ho.id,
+        field: "sale_price", oldRate, newRate,
+        source: "manual", createdBy: admin.id, createdByName: admin.username,
+      });
+    }
+
+    /* ---- 7. Integrity guard: every demo voucher must balance. ---- */
+    const unbalanced = await tx.select({ id: vouchers.id }).from(vouchers)
+      .where(sql`abs(${vouchers.totalDebit} - ${vouchers.totalCredit}) > 0.01`).limit(1);
+    if (unbalanced.length) {
+      throw new Error("Demo seed produced an unbalanced voucher — rolling back demo data.");
+    }
+  });
+
+  console.info(`[seed] demo data loaded for tenant "${getCurrentTenantSlug()}" (company "${comp.name}").`);
 }

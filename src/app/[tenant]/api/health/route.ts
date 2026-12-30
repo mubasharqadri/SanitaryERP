@@ -1,6 +1,7 @@
 import { db } from "@/db";
 import { sql } from "drizzle-orm";
 import { enterTenant } from "@/lib/tenant";
+import { demoDataEnabled } from "@/lib/seed";
 
 export const dynamic = "force-dynamic";
 
@@ -23,5 +24,16 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string
   } catch {
     companies = null;
   }
-  return Response.json({ ok: true, tenant, companies, seeded: companies !== null && companies > 0 });
+  // Demo diagnostic: "demo: true" when the opt-in demo dataset is loaded in
+  // this tenant (documents exist while SEED_DEMO_DATA is enabled).
+  let docCount: number | null = null;
+  try {
+    const result = await db.execute(sql`select count(*)::int as n from documents`);
+    const r = (Array.isArray(result) ? result : (result as unknown as { rows?: Array<{ n: number }> }).rows ?? []) as Array<{ n: number }>;
+    docCount = Number(r[0]?.n ?? 0);
+  } catch {
+    docCount = null;
+  }
+  const demo = demoDataEnabled() && docCount !== null && docCount > 0;
+  return Response.json({ ok: true, tenant, companies, seeded: companies !== null && companies > 0, documents: docCount, demo });
 }
