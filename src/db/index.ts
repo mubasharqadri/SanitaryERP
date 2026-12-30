@@ -1,42 +1,104 @@
-import { drizzle } from "drizzle-orm/node-postgres";
+import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
+import { AsyncLocalStorage } from "async_hooks";
+import { resolveTenantDatabaseUrl } from "@/lib/tenant-catalog";
 
-const databaseUrl = process.env.DATABASE_URL;
+/*
+ * Multi-tenant database access: ONE SEPARATE DATABASE PER CUSTOMER.
+ *
+ * Each tenant (path slug, e.g. "shakeel") owns its own PostgreSQL
+ * database, resolved from the tenant catalog (see src/lib/tenant-catalog.ts).
+ * The current tenant for a request is carried in AsyncLocalStorage —
+ * set explicitly by every route handler/page entry point via
+ * src/lib/tenant.ts — and the exported `db` proxy resolves to that
+ * tenant's Drizzle instance. The proxy FAILS CLOSED: any query attempted
+ * without a tenant context throws instead of silently touching the
+ * wrong database.
+ *
+ * Connection pools are cached per tenant slug (server infrastructure,
+ * never request data). No tenant data is ever stored in globals:
+ * the only shared state is the slug-keyed pool/instance cache.
+ *
+ * Connection strings are secrets: they are read from the environment,
+ * used to build pools, and never printed or logged anywhere.
+ */
 
-// `next build` imports every route module while collecting page data, but
-// does not execute any (all API routes are force-dynamic). Creating a pg
-// Pool does not open a connection, so during the production-build phase we
-// may fall back to a placeholder URL and let the build finish without real
-// credentials. At runtime a missing DATABASE_URL must still fail fast with
-// a clear error instead of silently trying to connect somewhere else.
-const isBuildPhase = process.env.NEXT_PHASE === "phase-production-build";
+type DbInstance = NodePgDatabase<Record<string, never>>;
 
-if (!databaseUrl && !isBuildPhase) {
-  throw new Error("DATABASE_URL is required");
+const tenantContext = new AsyncLocalStorage<{ tenant: string }>();
+
+export function enterTenantContext(tenant: string): void {
+  tenantContext.enterWith({ tenant });
 }
 
-const connectionString =
-  databaseUrl ?? "postgresql://placeholder:placeholder@localhost:5432/placeholder";
+export function getCurrentTenantSlug(): string {
+  const store = tenantContext.getStore();
+  if (!store?.tenant) {
+    throw new Error(
+      "Tenant context is not set. Every route handler and page must enter the tenant context (src/lib/tenant.ts) before querying the database.",
+    );
+  }
+  return store.tenant;
+}
+
+type TenantDbEntry = { pool: Pool; db: DbInstance };
 
 const globalForDb = globalThis as typeof globalThis & {
-  __arenaNextJsPostgresqlPool?: Pool;
+  __sanitaryErpTenantDbs?: Map<string, TenantDbEntry>;
 };
 
-export const pool =
-  globalForDb.__arenaNextJsPostgresqlPool ??
-  new Pool({
+function tenantDbCache(): Map<string, TenantDbEntry> {
+  if (!globalForDb.__sanitaryErpTenantDbs) {
+    globalForDb.__sanitaryErpTenantDbs = new Map();
+  }
+  return globalForDb.__sanitaryErpTenantDbs;
+}
+
+/** Drizzle instance for a tenant's own database (pool created lazily). */
+export function getTenantDb(slug: string): DbInstance {
+  const cache = tenantDbCache();
+  const hit = cache.get(slug);
+  if (hit) return hit.db;
+
+  const connectionString = resolveTenantDatabaseUrl(slug);
+  if (!connectionString) {
+    throw new Error(
+      `No database is configured for tenant "${slug}". Set TENANT_${slug.toUpperCase()}_DATABASE_URL in the environment.`,
+    );
+  }
+  const pool = new Pool({
     connectionString,
-    max: 10,
+    max: 5,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
     // Set DATABASE_SSL=require for managed PostgreSQL providers that require TLS.
     ssl: process.env.DATABASE_SSL === "require" ? { rejectUnauthorized: true } : undefined,
   });
+  const instance = drizzle(pool);
+  cache.set(slug, { pool, db: instance });
+  return instance;
+}
 
-// Reuse the pool across hot reloads and serverless invocations in every environment.
-globalForDb.__arenaNextJsPostgresqlPool = pool;
+/** Drizzle instance for the tenant bound to the current request. */
+export function getDb(): DbInstance {
+  return getTenantDb(getCurrentTenantSlug());
+}
 
-export const db = drizzle(pool);
+/**
+ * Shared `db` handle used across the app. Forwards every call to the
+ * current tenant's database (see AsyncLocalStorage note above) and
+ * throws when no tenant context has been entered.
+ */
+export const db: DbInstance = new Proxy({} as DbInstance, {
+  get(_target, prop) {
+    const instance = getDb();
+    const value = Reflect.get(instance, prop, instance);
+    return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(instance) : value;
+  },
+  has(_target, prop) {
+    return prop in getDb();
+  },
+});
 
-export type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
-export type DbExecutor = typeof db | DbTransaction;
+export type DbTransaction = Parameters<Parameters<DbInstance["transaction"]>[0]>[0];
+export type DbExecutor = DbInstance | DbTransaction;

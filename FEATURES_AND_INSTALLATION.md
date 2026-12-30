@@ -310,16 +310,16 @@ Follow this standard guide to deploy the ERP on a virtual private server (VPS) r
   sudo certbot --nginx -d erp.yourdomain.pk
   ```
 
-### Option B: Deploying on Vercel + Neon Serverless Postgres
+### Option B: Deploying on Vercel + Neon Serverless Postgres (multi-tenant)
+The app is multi-tenant with **one separate database per customer** and path-based URLs (`/shakeel`, `/alraheem`, `/serwar`). One repo / one Vercel project serves all tenants.
 1. Push the code to a Git repository (GitHub/GitLab).
-2. Connect Neon Serverless PostgreSQL or Supabase Postgres to get a database connection string.
-3. Import the repository into the Vercel Dashboard.
-4. Add environment variables `DATABASE_URL` and `SESSION_SECRET` in Vercel settings.
-5. In your project settings, set the Build Command to:
+2. Create one PostgreSQL database **per customer** (e.g. one Neon/Supabase database each: `shakeel_db`, `alraheem_db`, `serwar_db`) and apply the schema to each:
    ```bash
-   npx drizzle-kit push && next build
+   DATABASE_URL=<tenant-db-url> npx drizzle-kit migrate   # repeat for every tenant
    ```
-6. Deploy. Vercel automatically deploys the serverless edge handlers.
+3. Import the repository into the Vercel Dashboard.
+4. Add environment variables in Vercel settings: `TENANT_SLUGS=shakeel,alraheem,serwar`, one `TENANT_<SLUG>_DATABASE_URL` per tenant, and `SESSION_SECRET`. Never commit connection strings.
+5. Deploy. The root `/` shows a tenant picker; each tenant signs in at `/<tenant>/login` against its own database (first login seeds company, chart of accounts and admin).
 
 ---
 

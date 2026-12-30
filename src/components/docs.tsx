@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption } from "@/components/erp";
+import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption, withTenantFileName } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
 
 const num = (v: unknown) => (v === null || v === undefined || v === "" ? 0 : Number(v) || 0);
@@ -380,7 +380,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     const blob = new Blob(["\ufeff" + html], { type: "application/vnd.ms-excel" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = `${d.docNo}.xls`;
+    a.href = url; a.download = withTenantFileName(`${d.docNo}.xls`);
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     URL.revokeObjectURL(url);
   }

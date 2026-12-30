@@ -8,7 +8,7 @@ See [FEATURES_AND_INSTALLATION.md](./FEATURES_AND_INSTALLATION.md) for the full 
 
 1. Copy `.env.example` to `.env` and replace every placeholder.
 2. Set a strong, random `SESSION_SECRET` (at least 32 characters).
-3. Set `DATABASE_URL` to your PostgreSQL database. Set `DATABASE_SSL=require` when the provider requires TLS.
+3. Configure the tenant catalog: one **separate database per customer**, reached at `/<tenant>/…` (e.g. `/shakeel`). Set `TENANT_SLUGS=shakeel,alraheem,serwar` and one `TENANT_<SLUG>_DATABASE_URL` per tenant (see `.env.example`). Set `DATABASE_SSL=require` when the provider requires TLS. For local development only, leaving `TENANT_SLUGS` unset serves a single `default` tenant from `DATABASE_URL` at `/default/…`.
 4. When seeding a new database, set `SEED_ADMIN_PASSWORD` and `SEED_CASHIER_PASSWORD` to unique initial passwords. Existing databases with an administrator do not need these seed variables.
 5. Install and start the app:
 
@@ -30,7 +30,14 @@ npm run build
 
 TypeScript strict mode is enabled in `tsconfig.json`.
 
-All API routes are `force-dynamic`, so `npm run build` also succeeds in CI without real credentials: runtime secrets (`DATABASE_URL`, `SESSION_SECRET`) are only required when the built app actually serves requests, where a missing value fails fast instead of silently falling back.
+All API routes are `force-dynamic`, so `npm run build` also succeeds in CI without real credentials: runtime secrets (tenant database URLs, `SESSION_SECRET`) are only required when the built app actually serves requests, where a missing value fails fast instead of silently falling back.
+
+## Multi-tenancy (one database per customer)
+
+- URLs are path-based: `/shakeel/…`, `/alraheem/…`, `/serwar/…`. The root `/` is a tenant picker.
+- Each tenant's users, sessions, data and uploads live in **its own database** (`TENANT_<SLUG>_DATABASE_URL`). Sessions are signed, carry the tenant slug, and the cookie is scoped to `/<tenant>`; every page and API route re-verifies tenant + session + permissions.
+- To add a customer: create their database, run the migrations against it (`DATABASE_URL=<tenant url> npx drizzle-kit migrate`), add the slug to `TENANT_SLUGS` with its `TENANT_<SLUG>_DATABASE_URL`, redeploy. First login seeds that tenant's company, chart of accounts and admin (`SEED_ADMIN_PASSWORD`).
+- Uploads are stored per tenant under `uploads/<tenant>/` and served from `/<tenant>/api/uploads/…` (legacy `/uploads/…` links keep working for already-stored files).
 
 ## Uploads
 

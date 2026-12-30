@@ -1,0 +1,120 @@
+import { NextResponse } from "next/server";
+import { db } from "@/db";
+import { users, companies, branches } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+import { verifyLoginPassword, encodeSession, sessionCookie, clearSessionCookie, getSessionUser, getUserPermissions } from "@/lib/auth";
+import { ensureSeed } from "@/lib/seed";
+import { clearLoginFailures, loginRateLimit, recordLoginFailure } from "@/lib/rate-limit";
+import { enterTenant } from "@/lib/tenant";
+import { normalizeSlug as normalizeTenantSlug } from "@/lib/tenant-catalog";
+
+export const dynamic = "force-dynamic";
+
+export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+  const { tenant: rawTenant } = await ctx.params;
+  const tenant = normalizeTenantSlug(rawTenant);
+  const gate = enterTenant(tenant);
+  if (gate) return gate;
+  const url = new URL(req.url);
+  if (url.searchParams.get("options") === "1") {
+    // Public pre-login lookup: must not depend on seeding (a fresh database
+    // without SEED_* passwords used to fail here and break the login page
+    // before the user could even try to sign in).
+    try {
+      const companyRows = await db.select({ id: companies.id, name: companies.name, isDefault: companies.isDefault })
+        .from(companies).orderBy(companies.name);
+      const branchRows = await db.select({ id: branches.id, companyId: branches.companyId, code: branches.code, name: branches.name, isHeadOffice: branches.isHeadOffice })
+        .from(branches).where(eq(branches.active, true)).orderBy(branches.name);
+      return NextResponse.json({ companies: companyRows, branches: branchRows });
+    } catch {
+      return NextResponse.json(
+        { error: "Company and branch list is unavailable right now. Please try again in a moment." },
+        { status: 503 },
+      );
+    }
+  }
+  await ensureSeed();
+
+  const user = await getSessionUser();
+  if (!user) return NextResponse.json({ user: null }, { status: 401 });
+  const dbu = await db.select({ picture: users.picture }).from(users).where(eq(users.id, user.id)).limit(1);
+  const company = user.companyId ? await db.select({ name: companies.name }).from(companies).where(eq(companies.id, user.companyId)).limit(1) : [];
+  const branch = user.branchId ? await db.select({ name: branches.name }).from(branches).where(eq(branches.id, user.branchId)).limit(1) : [];
+  const perms = await getUserPermissions(user.id);
+  return NextResponse.json({
+    user: { ...user, picture: dbu[0]?.picture ?? null, companyName: company[0]?.name ?? null, branchName: user.allBranches ? "All Branches" : branch[0]?.name ?? null },
+    permissions: perms,
+  });
+}
+
+export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+  const { tenant: rawTenant } = await ctx.params;
+  const tenant = normalizeTenantSlug(rawTenant);
+  const gate = enterTenant(tenant);
+  if (gate) return gate;
+  try {
+    await ensureSeed();
+  } catch {
+    return NextResponse.json(
+      { error: "Server database is not ready yet. Check this tenant's database configuration (and SEED_ADMIN_PASSWORD / SEED_CASHIER_PASSWORD on a new database), then try again." },
+      { status: 503 },
+    );
+  }
+  const body = await req.json().catch(() => ({}));
+  if (body.action === "logout") {
+    const res = NextResponse.json({ ok: true });
+    res.headers.set("Set-Cookie", clearSessionCookie(tenant));
+    return res;
+  }
+
+  const { username, password } = body as { username?: string; password?: string };
+  if (!username || !password) return NextResponse.json({ error: "Username and password required" }, { status: 400 });
+  const loginKey = `${tenant}:${username.trim().toLowerCase().slice(0, 60)}`;
+  const limit = loginRateLimit(loginKey);
+  if (!limit.allowed) {
+    return NextResponse.json(
+      { error: "Too many failed login attempts. Try again later." },
+      { status: 429, headers: { "Retry-After": String(limit.retryAfter) } },
+    );
+  }
+
+  const rows = await db.select().from(users).where(eq(users.username, username.trim())).limit(1);
+  const u = rows[0];
+  const passwordValid = verifyLoginPassword(password, u?.active ? u.passwordHash : undefined);
+  if (!u || !u.active || !passwordValid) {
+    recordLoginFailure(loginKey);
+    return NextResponse.json({ error: "Invalid username or password" }, { status: 401 });
+  }
+
+  const companyId = Number(body.companyId);
+  if (!Number.isInteger(companyId) || companyId <= 0) return NextResponse.json({ error: "Select a company before signing in." }, { status: 400 });
+  const companyRows = await db.select().from(companies).where(eq(companies.id, companyId)).limit(1);
+  const company = companyRows[0];
+  if (!company) return NextResponse.json({ error: "Selected company was not found." }, { status: 400 });
+
+  const selectedBranchId = body.branchId === "" || body.branchId === null || body.branchId === undefined ? null : Number(body.branchId);
+  let branch: typeof branches.$inferSelect | null = null;
+  if (selectedBranchId !== null) {
+    const b = await db.select().from(branches).where(and(eq(branches.id, selectedBranchId), eq(branches.companyId, companyId), eq(branches.active, true))).limit(1);
+    if (!b[0]) return NextResponse.json({ error: "Selected branch does not belong to this company or is inactive." }, { status: 400 });
+    branch = b[0];
+  }
+
+  if (u.role !== "admin") {
+    if (u.companyId !== companyId) return NextResponse.json({ error: "Your user account is not assigned to this company." }, { status: 403 });
+    if (u.branchId == null) return NextResponse.json({ error: "Your user account has no assigned branch. Ask a company administrator to assign one." }, { status: 403 });
+    if (selectedBranchId !== u.branchId) return NextResponse.json({ error: "Your user account is not assigned to this branch." }, { status: 403 });
+  }
+
+  const session = {
+    tenant,
+    id: u.id, username: u.username, fullName: u.fullName, role: u.role, picture: u.picture ?? null,
+    companyId, branchId: selectedBranchId, companyName: company.name,
+    branchName: branch?.name ?? null,
+    allBranches: u.role === "admin" && selectedBranchId === null,
+  };
+  clearLoginFailures(loginKey);
+  const res = NextResponse.json({ ok: true, user: session });
+  res.headers.set("Set-Cookie", sessionCookie(encodeSession(session), tenant));
+  return res;
+}

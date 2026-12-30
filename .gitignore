@@ -3,6 +3,9 @@ node_modules/
 .next/
 out/
 uploads/
+# ...but never ignore the legacy uploads API route (source code, not user files):
+!/src/app/api/uploads/
+!/src/app/api/uploads/**
 *.tsbuildinfo
 .env
 .env.*

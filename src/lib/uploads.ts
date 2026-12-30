@@ -46,6 +46,11 @@ export function uploadDirectory(): string {
   return join(/*turbopackIgnore: true*/ process.cwd(), "uploads");
 }
 
+/** Per-tenant upload directory: every tenant's files stay in their own subtree. */
+export function uploadDirectoryForTenant(tenant: string): string {
+  return join(/*turbopackIgnore: true*/ process.cwd(), "uploads", tenant);
+}
+
 /** Existing installations may still have files in the old public directory. */
 export function legacyUploadDirectory(): string {
   return join(/*turbopackIgnore: true*/ process.cwd(), "public", "uploads");
