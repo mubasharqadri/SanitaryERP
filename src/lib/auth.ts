@@ -1,5 +1,5 @@
 import { createHmac, scryptSync, randomBytes, timingSafeEqual } from "crypto";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { db, getCurrentTenantSlug } from "@/db";
 import { users, permissions } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
@@ -93,11 +93,29 @@ export function decodeSession(token: string | undefined | null): SessionUser | n
   }
 }
 
-export async function getSessionUser(): Promise<SessionUser | null> {
+/**
+ * Every erp_session value the browser sent, in header order. Next's cookie
+ * jar is Map-backed and collapses duplicate names (last one wins), which
+ * would let a stale legacy cookie shadow the tenant-scoped one — so parse
+ * the raw Cookie header instead and fall back to the jar.
+ */
+export async function getSessionCookieValues(): Promise<string[]> {
+  try {
+    const raw = (await headers()).get("cookie") ?? "";
+    const values = raw
+      .split(";")
+      .map((part) => part.trim())
+      .filter((part) => part.startsWith(`${COOKIE}=`))
+      .map((part) => part.slice(COOKIE.length + 1));
+    if (values.length > 0) return values;
+  } catch {
+    // fall through to the cookie jar
+  }
   const jar = await cookies();
-  const user = decodeSession(jar.get(COOKIE)?.value);
-  if (!user) return null;
+  return jar.getAll(COOKIE).map((c) => c.value);
+}
 
+export async function getSessionUser(): Promise<SessionUser | null> {
   // Tenant binding: the signed session must belong to the tenant whose
   // context this request entered (i.e. the tenant in the URL). A session
   // issued for another tenant's database is never accepted here, and
@@ -108,12 +126,22 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   } catch {
     return null;
   }
-  if (!user.tenant || user.tenant !== currentTenant) return null;
+  if (!currentTenant) return null;
 
-  // A signed cookie must not keep working after the account is disabled or removed.
-  const rows = await db.select({ active: users.active, role: users.role }).from(users)
-    .where(and(eq(users.id, user.id), eq(users.active, true))).limit(1);
-  return rows[0] ? { ...user, role: rows[0].role } : null;
+  // A browser can hold several same-name cookies at once — e.g. a legacy
+  // Path=/ session from before path-based tenancy sitting next to the
+  // tenant-scoped one — and cookie ordering is not something we control.
+  // Try each signed token bound to THIS tenant until one belongs to an
+  // active user of this tenant's database (a disabled/removed account
+  // must not keep working through any of its cookies).
+  for (const value of await getSessionCookieValues()) {
+    const decoded = decodeSession(value);
+    if (!decoded || decoded.tenant !== currentTenant) continue;
+    const rows = await db.select({ active: users.active, role: users.role }).from(users)
+      .where(and(eq(users.id, decoded.id), eq(users.active, true))).limit(1);
+    if (rows[0]) return { ...decoded, role: rows[0].role };
+  }
+  return null;
 }
 
 export async function requireSessionUser(): Promise<SessionUser> {
@@ -130,6 +158,11 @@ export function sessionCookie(token: string, tenant: string) {
 
 export function clearSessionCookie(tenant: string) {
   return `${COOKIE}=; Path=/${tenant}; HttpOnly; SameSite=Strict; Max-Age=0${secureCookieAttribute()}`;
+}
+
+/** Expires the pre-tenancy Path=/ cookie so duplicate same-name cookies cannot linger. */
+export function legacyClearSessionCookie() {
+  return `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secureCookieAttribute()}`;
 }
 
 export const MENU_KEYS = [
