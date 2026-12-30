@@ -121,7 +121,7 @@ function LoginForm() {
           )}
           {!optsLoading && !optsError && companies.length === 0 && (
             <div className="rounded-xl bg-amber-50 px-4 py-2.5 text-sm text-amber-800">
-              No company found yet. Ask your administrator to create a company (Settings → Companies) after signing in, or check the server database setup.
+              No company found yet. This tenant database may be brand new: ask your administrator to confirm migrations are applied and SEED_ADMIN_PASSWORD is set in the server environment, then refresh.
             </div>
           )}
           {error && <div className="rounded-xl bg-rose-50 px-4 py-2.5 text-sm text-rose-700">{error}</div>}
