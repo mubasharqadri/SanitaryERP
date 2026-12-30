@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { users, companies, branches } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
-import { verifyLoginPassword, encodeSession, sessionCookie, clearSessionCookie, getSessionUser, getUserPermissions } from "@/lib/auth";
+import { verifyLoginPassword, encodeSession, sessionCookie, clearSessionCookie, legacyClearSessionCookie, getSessionUser, getUserPermissions } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
 import { clearLoginFailures, loginRateLimit, recordLoginFailure } from "@/lib/rate-limit";
 import { enterTenant } from "@/lib/tenant";
@@ -73,6 +73,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   if (body.action === "logout") {
     const res = NextResponse.json({ ok: true });
     res.headers.set("Set-Cookie", clearSessionCookie(tenant));
+    res.headers.append("Set-Cookie", legacyClearSessionCookie());
     return res;
   }
 
@@ -125,5 +126,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   clearLoginFailures(loginKey);
   const res = NextResponse.json({ ok: true, user: session });
   res.headers.set("Set-Cookie", sessionCookie(encodeSession(session), tenant));
+  // Drop any pre-tenancy Path=/ cookie so it can never shadow this tenant's.
+  res.headers.append("Set-Cookie", legacyClearSessionCookie());
   return res;
 }

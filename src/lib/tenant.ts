@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
 import { enterTenantContext } from "@/db";
 import { isCatalogSlug, normalizeSlug } from "@/lib/tenant-catalog";
-import { decodeSession, getSessionUser, type SessionUser } from "@/lib/auth";
+import { decodeSession, getSessionCookieValues, getSessionUser, type SessionUser } from "@/lib/auth";
 
 /*
  * Per-request tenant guard. EVERY API route handler, page/layout and
@@ -44,9 +43,14 @@ export async function requireTenantUser(
  * against that tenant's database.
  */
 export async function requireUserFromTokenTenant(): Promise<SessionUser | null> {
-  const jar = await cookies();
-  const decoded = decodeSession(jar.get("erp_session")?.value);
-  const claimed = decoded?.tenant ? normalizeSlug(decoded.tenant) : "";
-  if (!claimed || enterTenant(claimed)) return null;
-  return getSessionUser();
+  // Browsers may hold several erp_session cookies (legacy Path=/ plus
+  // tenant-scoped ones); try each signed token's tenant claim in turn.
+  for (const value of await getSessionCookieValues()) {
+    const decoded = decodeSession(value);
+    const claimed = decoded?.tenant ? normalizeSlug(decoded.tenant) : "";
+    if (!claimed || enterTenant(claimed)) continue;
+    const user = await getSessionUser();
+    if (user) return user;
+  }
+  return null;
 }
