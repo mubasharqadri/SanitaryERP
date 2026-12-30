@@ -17,9 +17,18 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   if (gate) return gate;
   const url = new URL(req.url);
   if (url.searchParams.get("options") === "1") {
-    // Public pre-login lookup: must not depend on seeding (a fresh database
-    // without SEED_* passwords used to fail here and break the login page
-    // before the user could even try to sign in).
+    // Public pre-login lookup. On a brand-new tenant database this used to
+    // return an empty company list (or fail outright before migrations),
+    // leaving the login page with nothing to select. Best-effort seed
+    // first: when SEED_ADMIN_PASSWORD/SEED_CASHIER_PASSWORD are configured
+    // the tenant initializes itself here; when they are missing (or tables
+    // do not exist yet) seeding simply fails silently and the queries
+    // below produce the existing clear error/empty states.
+    try {
+      await ensureSeed();
+    } catch {
+      // Fresh/unmigrated database without seed credentials: fall through.
+    }
     try {
       const companyRows = await db.select({ id: companies.id, name: companies.name, isDefault: companies.isDefault })
         .from(companies).orderBy(companies.name);
