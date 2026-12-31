@@ -9,7 +9,7 @@ type Party = { id: number; name: string; nameUrdu?: string | null; filerStatus: 
 const CAT_EMOJI: Record<string, string> = { "Sanitary Ware": "🚽", Tiles: "🧱", "Brass Fittings": "🔧", Accessories: "🧰", General: "📦" };
 
 export default function PosPage() {
-  const { data, reload } = useApi<{ items: Item[] }>("/api/items");
+  const { data: warehouseData } = useApi<{ rows: Array<{id: number; name: string; active: boolean}> }>("/api/admin?entity=warehouses");
   const { data: partyData } = useApi<{ parties: Party[] }>("/api/parties?type=customer");
   const { data: taxData } = useApi<{ settings: { salesTaxRate: string; enableSalesTax: boolean; furtherTaxRate: string; enableFurtherTax: boolean } }>("/api/tax");
   const printCtx = usePrintContext();
@@ -19,6 +19,10 @@ export default function PosPage() {
   const [payMode, setPayMode] = useState("cash");
   const [tendered, setTendered] = useState("");
   const [partyId, setPartyId] = useState("");
+  const [warehouseChoice, setWarehouseChoice] = useState("");
+  const activeWarehouses = (warehouseData?.rows ?? []).filter(w=>w.active);
+  const warehouseId = warehouseChoice || (activeWarehouses.length === 1 ? String(activeWarehouses[0].id) : "");
+  const { data, reload } = useApi<{ items: Item[] }>(warehouseId ? "/api/items?warehouseId="+encodeURIComponent(warehouseId) : null);
   const [taxOn, setTaxOn] = useState(true);
   const [receipt, setReceipt] = useState<{
     docId: number; docNo: string; lines: CartLine[]; subtotal: number; salesTax: number; furtherTax: number;
@@ -71,12 +75,13 @@ export default function PosPage() {
 
   async function checkout() {
     if (!cart.length) return setMsg("!Cart is empty");
+    if (!warehouseId) return setMsg("!Select the warehouse for this POS sale");
     try {
       const res = await api<{ document: { id: number; docNo: string; subtotal: string; salesTax: string; furtherTax: string; grandTotal: string; fbrStatus: string; fbrInvoiceNo: string | null; fbrUsin: string | null; fbrQr: string | null }; fbr?: { ok: boolean; fbrInvoiceNo?: string; errors?: string[] } }>("/api/documents", {
         method: "POST",
         body: JSON.stringify({
           header: {
-            docType: "POS", partyId: partyId || null, date: new Date().toISOString().slice(0, 10),
+            docType: "POS", partyId: partyId || null, warehouseId: Number(warehouseId), date: new Date().toISOString().slice(0, 10),
             paidAmount, paymentMode: payMode,
             taxExempt: !taxOn, chargeFurtherTax: !!partyId, aitSection: "none",
           },
@@ -124,6 +129,7 @@ export default function PosPage() {
               <button key={c} onClick={() => setCat(cat === c ? "" : c)} className={`rounded-lg px-3 py-1.5 text-sm font-semibold ${cat === c ? "bg-indigo-600 text-white" : "bg-white border"}`}>{CAT_EMOJI[c] ?? "📦"} {c}</button>
             ))}
           </div>
+          {!warehouseId && <p className="rounded border bg-white p-3 text-sm">Select a warehouse to load saleable stock.</p>}
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-4">
             {items.map((it) => (
               <button key={it.id} onClick={() => addItem(it)} disabled={it.stock <= 0}
@@ -141,6 +147,12 @@ export default function PosPage() {
         </div>
         <div className="rounded-2xl border bg-white p-4 shadow-sm">
           <h3 className="font-bold">🧾 Current Bill</h3>
+          <label className="mt-2 block text-sm font-medium">Warehouse *
+            <select aria-label="Warehouse" value={warehouseId} onChange={(e) => { setWarehouseChoice(e.target.value); setCart([]); }} className={inputCls}>
+              <option value="">Select warehouse</option>
+              {activeWarehouses.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+            </select>
+          </label>
           <select value={partyId} onChange={(e) => setPartyId(e.target.value)} className={`${inputCls} mt-2`}>
             <option value="">Walk-in Customer</option>
             {(partyData?.parties ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}{p.salesTaxRegistered ? "" : " (unreg.)"}</option>)}
@@ -192,7 +204,7 @@ export default function PosPage() {
                 )}
               </div>
             )}
-            <Btn tone="success" onClick={checkout} disabled={!cart.length}>
+            <Btn tone="success" onClick={checkout} disabled={!cart.length || !warehouseId}>
               <span className="block w-full py-1 text-base">✅ Charge Rs {money(total)}</span>
             </Btn>
             <button onClick={() => setCart([])} className="mt-2 w-full rounded-lg border py-2 text-sm text-slate-600">Clear</button>

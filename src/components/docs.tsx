@@ -3,6 +3,7 @@ import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption, withTenantFileName } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
+import { defaultAitSection, hasDocumentLineIdentity, requiresStockWarehouse } from "@/lib/document-validation";
 
 const num = (v: unknown) => (v === null || v === undefined || v === "" ? 0 : Number(v) || 0);
 
@@ -101,7 +102,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const isPurchase = docType === "PO" || docType === "PINV" || docType === "PRET";
   const party = (partyData?.parties ?? []).find((p) => String(p.id) === h.partyId) ?? null;
   const filer: string = h.buyerFilerStatus || party?.filerStatus || "non_filer";
-  const aitSection = h.aitSection || tax?.defaultAitSection || "goods";
+  const aitSection = defaultAitSection(h.aitSection, tax?.defaultAitSection);
   const stRate = h.taxExempt ? 0 : (h.salesTaxRate !== "" ? Number(h.salesTaxRate) : Number(tax?.salesTaxRate ?? 18));
 
   // Filter linked invoice candidates to only those matching current party
@@ -114,13 +115,13 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const lineCalc = lines.map((l) => {
     const g = l.qty * l.rate;
     const taxable = Math.round((g - (g * (l.discountPct ?? 0)) / 100) * 100) / 100;
-    const exempt = isAdj ? true : !!l.taxExempt;
+    const exempt = isAdj || h.taxExempt || !!l.taxExempt;
     const r = exempt ? 0 : (l.salesTaxRate === undefined || l.salesTaxRate === "" ? globalRate : Number(l.salesTaxRate));
     const st = Math.round(((taxable * r) / 100) * 100) / 100;
     const fr = ftAllowed && !exempt && taxable > 0 ? Number(tax?.furtherTaxRate ?? 4) : 0;
     const ft = Math.round((((taxable + st) * fr) / 100) * 100) / 100;
-    const sec = isAdj ? "none" : (l.aitSection === "none" ? "none" : (l.aitSection && l.aitSection !== "" ? l.aitSection : (tax?.enableAit === false ? "none" : (tax?.defaultAitSection ?? "goods"))));
-    const ar = !sec || sec === "none" ? 0 : (l.aitRate !== undefined && l.aitRate !== "" ? Number(l.aitRate) : aitRate(tax, sec, filer));
+    const sec = isAdj || !tax?.enableAit ? "none" : defaultAitSection(l.aitSection, aitSection);
+    const ar = sec === "none" || (exempt && (l.aitRate === undefined || l.aitRate === "")) ? 0 : (l.aitRate !== undefined && l.aitRate !== "" ? Number(l.aitRate) : aitRate(tax, sec, filer));
     const at = Math.round(((taxable * ar) / 100) * 100) / 100;
     return { taxable, st, ft, total: taxable + st + ft, ait: at };
   });
@@ -137,7 +138,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const svcTotal = lines.reduce((a, l, i) => a + ((l.itemType || "goods") === "services" ? lineCalc[i].taxable : 0), 0);
   const aitTotal = lineCalc.reduce((a, c) => a + c.ait, 0);
   const ftRate = ftAllowed ? Number(tax?.furtherTaxRate ?? 4) : 0;
-  const aitR = !tax?.enableAit || aitSection === "none" ? 0 : (h.aitRateOverride !== "" ? Number(h.aitRateOverride) : aitRate(tax, aitSection, filer));
+  const aitR = subtotal > 0 ? Math.round((aitTotal / subtotal) * 10000) / 100 : 0;
   const aitAmt = Math.round(aitTotal * 100) / 100;
   const netPayable = isAdj ? grand : Math.max(0, Math.round((grand - aitAmt) * 100) / 100);
 
@@ -249,8 +250,10 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   }
 
   async function save() {
-    const usable = lines.filter((l) => l.itemId || (l.description ?? "").trim() || num(l.qty) > 0 || num(l.rate) > 0);
+    const usable = lines.filter(hasDocumentLineIdentity);
+    if (lines.some(l => !hasDocumentLineIdentity(l) && (num(l.rate) !== 0 || (num(l.qty) !== 1 && num(l.qty) !== 0)))) return setMsg("!Choose an item or description for each entered line");
     if (!usable.length) return setMsg("!Add at least one line item");
+    if (requiresStockWarehouse(docType, usable) && !h.warehouseId) return setMsg("!Select a warehouse before posting stock movement");
     const blankDropped = lines.length - usable.length;
     try {
       const isEdit = editId !== null;

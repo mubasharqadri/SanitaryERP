@@ -2,7 +2,7 @@ import { tenantRoute } from "@/lib/tenant";
 import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
-import { items, stockLedger, companies } from "@/db/schema";
+import { items, stockLedger, companies, warehouses } from "@/db/schema";
 import { eq, ilike, or, and, sql } from "drizzle-orm";
 import { enterTenant, requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
@@ -14,13 +14,14 @@ import { toPublicCatalogItem } from "@/lib/catalog";
 
 export const dynamic = "force-dynamic";
 
-export async function stockMap(scopeUser?: ScopedUser): Promise<Record<number, { stock: number; sold30: number; soldTotal: number }>> {
+export async function stockMap(scopeUser?: ScopedUser, warehouseId?: number): Promise<Record<number, { stock: number; sold30: number; soldTotal: number }>> {
   const itemScope = scopeUser ? scopedWhere(scopeUser, items.companyId, items.branchId, { allowCompanyWide: true }) : undefined;
-  const moveScope = scopeUser ? scopedWhere(scopeUser, stockLedger.companyId, stockLedger.branchId, { branchOperational: true }) : undefined;
+  const baseMoveScope = scopeUser ? scopedWhere(scopeUser, stockLedger.companyId, stockLedger.branchId, { branchOperational: true }) : undefined;
+  const moveScope = warehouseId === undefined ? baseMoveScope : and(baseMoveScope, eq(stockLedger.warehouseId,warehouseId));
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - 30);
   const [all,moves]= await Promise.all([
-    db.select({id:items.id,opening:items.openingStock}).from(items).where(itemScope),
+    db.select({id:items.id,opening:items.openingStock,warehouseId:items.warehouseId}).from(items).where(itemScope),
     db.select({id:stockLedger.itemId,
       net:sql<string>`coalesce(sum(case when ${stockLedger.docType}='SRET' and ${stockLedger.returnCondition} in ('damaged','broken') then 0 else ${stockLedger.qtyIn}-${stockLedger.qtyOut} end),0)`,
       sold:sql<string>`coalesce(sum(case when ${stockLedger.docType} in ('SINV','POS','SO') then ${stockLedger.qtyOut} else 0 end),0)`,
@@ -28,7 +29,7 @@ export async function stockMap(scopeUser?: ScopedUser): Promise<Record<number, {
     }).from(stockLedger).where(moveScope).groupBy(stockLedger.itemId)
   ]);
   const map:Record<number,{stock:number;sold30:number;soldTotal:number}>={};
-  for(const it of all)map[it.id]={stock:num(it.opening),sold30:0,soldTotal:0};
+  for(const it of all)map[it.id]={stock:warehouseId === undefined || it.warehouseId === warehouseId ? num(it.opening) : 0,sold30:0,soldTotal:0};
   for(const m of moves)if(m.id&&map[m.id]){map[m.id].stock+=num(m.net);map[m.id].sold30=num(m.recent);map[m.id].soldTotal=num(m.sold);}
   return map;
 }
@@ -99,6 +100,13 @@ async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }
     scopeUser = { id: 0, username: "storefront", fullName: "Storefront", role: "admin", companyId: co[0].id, branchId: null, allBranches: true };
   }
   await ensureSeed();
+  let selectedWarehouse: number | undefined;
+  if (!publicMode && url.searchParams.has("warehouseId")) {
+    selectedWarehouse = Number(url.searchParams.get("warehouseId"));
+    if (!Number.isSafeInteger(selectedWarehouse) || selectedWarehouse <= 0) return NextResponse.json({error:"Invalid warehouse"},{status:400});
+    const allowed = await db.select({id:warehouses.id}).from(warehouses).where(and(eq(warehouses.id,selectedWarehouse),eq(warehouses.active,true),scopedWhere(scopeUser!,warehouses.companyId,warehouses.branchId,{branchOperational:true}))).limit(1);
+    if (!allowed.length) return forbidden();
+  }
   const search = url.searchParams.get("search") ?? "";
   const category = url.searchParams.get("category") ?? "";
   const conds = [];
@@ -114,7 +122,7 @@ async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }
   const query=db.select().from(items).where(where).orderBy(items.name,items.id);
   const rows=requested?await query.limit(pageSize).offset((page-1)*pageSize):await query;
   const total=requested?Number((await db.select({n:sql<number>`count(*)`}).from(items).where(where))[0]?.n??0):rows.length;
-  const sm = await stockMap(scopeUser);
+  const sm = await stockMap(scopeUser, selectedWarehouse);
   const out = rows.map((r) => {
     const stock = {
       stock: Math.round((sm[r.id]?.stock ?? num(r.openingStock)) * 100) / 100,

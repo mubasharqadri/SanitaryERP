@@ -13,6 +13,7 @@ import { num, todayISO } from "@/lib/utils";
 import { nextDocNo, computeTotals, postStock, postFinancialVoucher, deleteDocumentCascade, audit, round2, syncPurchaseRates } from "@/lib/posting";
 import { getTaxSettings, aitRateFor, computeInvoiceTax, validateNTN, validateSTRN, type AitSection, type FilerStatus } from "@/lib/tax";
 import { getFbrSettings } from "@/lib/fbr";
+import { defaultAitSection, hasDocumentLineIdentity, requiresStockWarehouse } from "@/lib/document-validation";
 import { syncDocument } from "@/app/[tenant]/api/fbr/route";
 import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 
@@ -98,9 +99,9 @@ async function validateReturnCaps(docType: string, linkedInvoiceId: number | nul
 
 
 const SALE_RATE_DOCS = ["QUOT", "SO", "SINV", "POS"];
-const STOCK_OUT_SALES = ["SINV", "POS"];
+const STOCK_OUT_SALES = ["SINV", "POS", "PRET", "ADJ"];
 
-type SaleLineLike = { itemId?: number | null; qty: number; rate: number; amount?: number; itemType?: string };
+type SaleLineLike = { itemId?: number | null; qty: number; rate: number; amount?: number; itemType?: string; adjDirection?: string };
 
 /** Saleable stock per item (optionally in one warehouse): ledger movements
  *  (damaged/broken returns excluded, mirroring stockMap) plus opening stock
@@ -121,7 +122,7 @@ async function availableStockByItem(itemIds: number[], warehouseId: number | nul
     map.set(m.itemId, round2((map.get(m.itemId) ?? 0) + (isLoss ? 0 : num(m.qtyIn) - num(m.qtyOut))));
   }
   for (const it of itemRows) {
-    const attributed = warehouseId == null || it.warehouseId == null || it.warehouseId === warehouseId;
+    const attributed = warehouseId == null || it.warehouseId === warehouseId;
     if (attributed) map.set(it.id, round2((map.get(it.id) ?? 0) + num(it.openingStock)));
   }
   return map;
@@ -131,7 +132,7 @@ async function availableStockByItem(itemIds: number[], warehouseId: number | nul
  * Sales-document guards:
  *  - QUOT / SO / SINV / POS: the effective sale rate (after line discount)
  *    must not fall below the item's purchase (cost) rate.
- *  - SINV / POS: quantity must not exceed saleable stock in the document
+ *  - Sales, purchase returns and stock-out adjustments: quantity must not exceed saleable stock in the document
  *    warehouse unless the user holds the negative_stock (Edit) right.
  * ownDocId (edit): this document's existing lines are added back to the
  * available stock because its deduction is already in the ledger.
@@ -141,6 +142,7 @@ async function validateSaleLineRules(opts: {
   user: { id: number; username: string; role: string }; ownDocId?: number;
 }, executor:DbExecutor=db): Promise<string | null> {
   const { docType, lines } = opts;
+  if (requiresStockWarehouse(docType, lines) && (!opts.warehouseId || !Number.isSafeInteger(opts.warehouseId) || opts.warehouseId < 1)) return "Warehouse required for stock movement. Select the actual warehouse before posting.";
   const itemIds = [...new Set(lines.map((l) => l.itemId).filter((x): x is number => !!x))];
   if (!itemIds.length) return null;
   const itemRows = await executor.select({ id: items.id, code: items.code, name: items.name, costPrice: items.costPrice })
@@ -164,16 +166,16 @@ async function validateSaleLineRules(opts: {
   if (STOCK_OUT_SALES.includes(docType)) {
     const want = new Map<number, number>();
     for (const l of lines) {
-      if (!l.itemId || l.itemType === "services" || !(num(l.qty) > 0)) continue;
+      if (!l.itemId || l.itemType === "services" || !(num(l.qty) > 0) || (docType === "ADJ" && l.adjDirection !== "out")) continue;
       want.set(l.itemId, round2((want.get(l.itemId) ?? 0) + num(l.qty)));
     }
     if (!want.size) return null;
     const avail = await availableStockByItem([...want.keys()], opts.warehouseId, opts.companyId,executor);
     if (opts.ownDocId) {
-      const own = await executor.select({ itemId: documentLines.itemId, qty: documentLines.qty, itemType: documentLines.itemType })
-        .from(documentLines).where(eq(documentLines.documentId, opts.ownDocId));
+      const own = await executor.select({ itemId: stockLedger.itemId, qtyOut: stockLedger.qtyOut })
+        .from(stockLedger).where(and(eq(stockLedger.documentId, opts.ownDocId), eq(stockLedger.warehouseId, opts.warehouseId!)));
       for (const o of own) {
-        if (o.itemId && o.itemType !== "services") avail.set(o.itemId, round2((avail.get(o.itemId) ?? 0) + num(o.qty)));
+        if (o.itemId) avail.set(o.itemId, round2((avail.get(o.itemId) ?? 0) + num(o.qtyOut)));
       }
     }
     for (const [iid, need] of want) {
@@ -466,6 +468,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch scope" }, { status: 400 }); }
   const rawLines = (body.lines ?? []) as Array<{ itemId?: number | null; description?: string; qty: number; unit?: string; rate: number; discountPct?: number; returnCondition?: string; itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; furtherTaxRate?: number | string; aitSection?: string; aitRate?: number | string; adjDirection?: string }>;
   if (!Array.isArray(rawLines)||!rawLines.length||rawLines.length>1000) return NextResponse.json({error:"Add 1–1000 line items"},{status:400});
+  if(rawLines.some(l=>!hasDocumentLineIdentity(l))) return NextResponse.json({error:"Every document line requires an item or description"},{status:400});
   if(rawLines.some(l=>!l||!Number.isFinite(Number(l.qty))||Number(l.qty)<=0||!Number.isFinite(Number(l.rate))||Number(l.rate)<0||Number(l.discountPct??0)<0||Number(l.discountPct??0)>100)) return NextResponse.json({error:"Invalid quantity, rate, or discount"},{status:400});
 
   const partyId = docType === "ADJ" ? null : (h.partyId ? Number(h.partyId) : null);
@@ -493,7 +496,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
     itemType: (l as { itemType?: string }).itemType === "services" ? "services" : "goods",
     // Stock adjustments are internal corrections: no party, no sales tax, no AIT.
     // Direction is per line ('in' adds stock, 'out' reduces it); qty stays positive.
-    taxExempt: docType === "ADJ" ? true : (l as { taxExempt?: boolean }).taxExempt === true,
+    taxExempt: docType === "ADJ" || h.taxExempt === true || (l as { taxExempt?: boolean }).taxExempt === true,
     aitSection: docType === "ADJ" ? "none" : l.aitSection,
     aitRate: docType === "ADJ" ? undefined : l.aitRate,
     adjDirection: l.adjDirection === "out" ? "out" : "in",
@@ -519,7 +522,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
     chargeFurtherTax: tax.enableFurtherTax && (h.chargeFurtherTax ?? true) && SALES_SIDE.includes(docType),
     furtherTaxRate: num(tax.furtherTaxRate),
     enableAit: tax.enableAit,
-    defaultAitSection: (h.aitSection ?? tax.defaultAitSection ?? "goods"),
+    defaultAitSection: defaultAitSection(h.aitSection, tax.defaultAitSection),
     buyerFiler: filer,
     aitGoodsFiler: tax.aitGoodsFiler, aitGoodsLate: tax.aitGoodsLate, aitGoodsNon: tax.aitGoodsNon,
     aitServicesFiler: tax.aitServicesFiler, aitServicesLate: tax.aitServicesLate, aitServicesNon: tax.aitServicesNon,
@@ -673,6 +676,7 @@ async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }
   const date = String(h.date || oldDoc.date || todayISO());
   const rawLines = (body.lines ?? []) as Array<{ itemId?: number | null; description?: string; qty: number; unit?: string; rate: number; discountPct?: number; returnCondition?: string; itemType?: string; taxExempt?: boolean; salesTaxRate?: number | string; furtherTaxRate?: number | string; aitSection?: string; aitRate?: number | string; adjDirection?: string }>;
   if (!Array.isArray(rawLines)||!rawLines.length||rawLines.length>1000) return NextResponse.json({error:"Add 1–1000 line items"},{status:400});
+  if(rawLines.some(l=>!hasDocumentLineIdentity(l))) return NextResponse.json({error:"Every document line requires an item or description"},{status:400});
   if(rawLines.some(l=>!l||!Number.isFinite(Number(l.qty))||Number(l.qty)<=0||!Number.isFinite(Number(l.rate))||Number(l.rate)<0||Number(l.discountPct??0)<0||Number(l.discountPct??0)>100)) return NextResponse.json({error:"Invalid quantity, rate, or discount"},{status:400});
 
   const partyId = docType === "ADJ" ? null : (h.partyId ? Number(h.partyId) : null);
@@ -697,7 +701,7 @@ async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }
     itemType: (l as { itemType?: string }).itemType === "services" ? "services" : "goods",
     // Stock adjustments are internal corrections: no party, no sales tax, no AIT.
     // Direction is per line ('in' adds stock, 'out' reduces it); qty stays positive.
-    taxExempt: docType === "ADJ" ? true : (l as { taxExempt?: boolean }).taxExempt === true,
+    taxExempt: docType === "ADJ" || h.taxExempt === true || (l as { taxExempt?: boolean }).taxExempt === true,
     aitSection: docType === "ADJ" ? "none" : l.aitSection,
     aitRate: docType === "ADJ" ? undefined : l.aitRate,
     adjDirection: l.adjDirection === "out" ? "out" : "in",
@@ -723,7 +727,7 @@ async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }
     chargeFurtherTax: tax.enableFurtherTax && (h.chargeFurtherTax ?? true) && SALES_SIDE.includes(docType),
     furtherTaxRate: num(tax.furtherTaxRate),
     enableAit: tax.enableAit,
-    defaultAitSection: (h.aitSection ?? tax.defaultAitSection ?? "goods"),
+    defaultAitSection: defaultAitSection(h.aitSection, tax.defaultAitSection),
     buyerFiler: filer,
     aitGoodsFiler: tax.aitGoodsFiler, aitGoodsLate: tax.aitGoodsLate, aitGoodsNon: tax.aitGoodsNon,
     aitServicesFiler: tax.aitServicesFiler, aitServicesLate: tax.aitServicesLate, aitServicesNon: tax.aitServicesNon,
