@@ -1,8 +1,10 @@
+import { tenantRoute } from "@/lib/tenant";
+import { claimImportPosting, completeImportPosting, ImportPostingError, importPostingErrorResponse, getImportPosting } from "@/lib/import-posting";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { parties, vouchers, voucherLines, paymentPromises } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
@@ -21,7 +23,7 @@ export const dynamic = "force-dynamic";
  * settle the party balance until an authorized user clears them (Cheque Register).
  * An optional balance promise (waada) is recorded in payment_promises.
  */
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -47,6 +49,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   if (earlyDiscount < 0 || discount < 0) return NextResponse.json({ error: "Discounts cannot be negative" }, { status: 400 });
 
   const isCustomer = party.type !== "vendor";
+  if (!(await permitted(user, isCustomer ? "customer_receipts" : "vendor_payments", "create"))) return forbidden();
   if (isCustomer && kind === "payment") return NextResponse.json({ error: "For a customer use Receipt or Refund" }, { status: 400 });
   if (!isCustomer && kind === "receipt") return NextResponse.json({ error: "For a vendor use Payment or Refund" }, { status: 400 });
   const flow = isCustomer ? (kind === "refund" ? "out" : "in") : (kind === "refund" ? "in" : "out");
@@ -61,18 +64,19 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   const voucherType = flow === "in" ? (method === "cash" ? "CRV" : "BRV") : (method === "cash" ? "CPV" : "BPV");
 
   let writeScope;
-  try { writeScope = await resolveWriteScope(user as ScopedUser, party.companyId ?? undefined, party.branchId ?? undefined); }
+  try { const imp=getImportPosting(); writeScope = await resolveWriteScope(user as ScopedUser, party.companyId ?? undefined, imp?.branchId ?? (user.role === "admin" ? (party.branchId ?? undefined) : undefined)); }
   catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch" }, { status: 400 }); }
 
   const result = await db.transaction(async (tx) => {
-    const cashId = await accountIdByCode("1001", tx);
-    const bankId = await accountIdByCode("1002", tx);
-    const recvId = await accountIdByCode("1100", tx);
-    const payId = await accountIdByCode("2001", tx);
-    const discAllowId = await accountIdByCode("4100", tx);
-    const discRecvId = await accountIdByCode("4300", tx);
-    const chqHandId = await accountIdByCode("1110", tx);
-    const chqIssuedId = await accountIdByCode("1115", tx);
+    const importId=await claimImportPosting(tx,isCustomer?"receipt":"payment",writeScope,user.id);
+    const cashId = await accountIdByCode("1001", tx, writeScope.companyId);
+    const bankId = await accountIdByCode("1002", tx, writeScope.companyId);
+    const recvId = await accountIdByCode("1100", tx, writeScope.companyId);
+    const payId = await accountIdByCode("2001", tx, writeScope.companyId);
+    const discAllowId = await accountIdByCode("4100", tx, writeScope.companyId);
+    const discRecvId = await accountIdByCode("4300", tx, writeScope.companyId);
+    const chqHandId = await accountIdByCode("1110", tx, writeScope.companyId);
+    const chqIssuedId = await accountIdByCode("1115", tx, writeScope.companyId);
     const need: Array<[string, number | null]> = [["1001 Cash in Hand", cashId], ["1002 Bank", bankId], isCustomer ? ["1100 Accounts Receivable", recvId] : ["2001 Accounts Payable", payId]];
     if (method === "cheque") need.push(flow === "in" ? ["1110 Cheques in Hand", chqHandId] : ["1115 Cheques Issued", chqIssuedId]);
     if (kind === "receipt") need.push(["4100 Sales Discount Allowed", discAllowId]);
@@ -132,12 +136,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
       promise = { id: pRows[0].id, promisedDate: String(pRows[0].promisedDate).slice(0, 10) };
     }
     await audit(user.id, user.username, "create", "vouchers", String(v.id), { via: "payments", kind, method, flow, settled, chequeNo }, tx);
+    await completeImportPosting(tx,importId,vNo);
     return { voucher: v, promise };
-  }).catch((e) => ({ error: e instanceof Error ? e.message : "Save failed" } as const));
+  }).catch((e) => e instanceof ImportPostingError ? e : ({ error: e instanceof Error ? e.message : "Save failed" } as const));
+  if(result instanceof ImportPostingError)return importPostingErrorResponse(result)!;
 
-  if ("error" in result) return NextResponse.json({ error: result.error }, { status: 400 });
+  if ("error" in result) return NextResponse.json({ error: /failed query|params:|select .* from|insert into/i.test(result.error) ? "Payment posting failed. Check the input and chart of accounts." : result.error }, { status: 400 });
   return NextResponse.json({
     voucher: result.voucher, settledAmount: settled, promise: result.promise,
     party: { id: party.id, name: party.name, type: party.type },
   });
 }
+
+export const POST = tenantRoute(handlePOST);

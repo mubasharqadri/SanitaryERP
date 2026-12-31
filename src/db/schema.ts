@@ -104,6 +104,30 @@ export const users = pgTable(
   ]
 );
 
+/** Server-side session registry. A cookie alone never authorizes access. */
+export const authSessions = pgTable("auth_sessions", {
+  id: varchar("id", {length: 64}).primaryKey(),
+  userId: integer("user_id").notNull().references(() => users.id, {onDelete: "cascade"}),
+  expiresAt: timestamp("expires_at", {withTimezone: true}).notNull(),
+}, t => [index("auth_sessions_user_idx").on(t.userId), index("auth_sessions_expiry_idx").on(t.expiresAt)]);
+
+export const authLoginAttempts = pgTable("auth_login_attempts", {
+  key: varchar("key", {length: 128}).primaryKey(),
+  count: integer("count").notNull().default(0),
+  resetAt: timestamp("reset_at", {withTimezone:true}).notNull(),
+}, t => [index("auth_login_attempts_reset_idx").on(t.resetAt)]);
+
+export const attachments = pgTable("attachments", {
+  id:varchar("id",{length:80}).primaryKey(),
+  userId:integer("user_id").references(()=>users.id,{onDelete:"set null"}),
+  companyId:integer("company_id").notNull().references(()=>companies.id,{onDelete:"restrict"}),
+  branchId:integer("branch_id").references(()=>branches.id,{onDelete:"restrict"}),
+  mime:varchar("mime",{length:120}).notNull(),
+  storageKey:text("storage_key").notNull(),
+  storageBackend:varchar("storage_backend",{length:12}).notNull(),
+  size:integer("size").notNull(),
+  createdAt:timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+},t=>[index("attachments_company_idx").on(t.companyId,t.branchId)]);
 /* ============ Permissions (Odoo-like menu rights) ============ */
 export const permissions = pgTable(
   "permissions",
@@ -179,7 +203,7 @@ export const accounts = pgTable(
     deletedAt: timestamp("deleted_at"),
   },
   (t) => [
-    uniqueIndex("accounts_code_uidx").on(t.code),
+    uniqueIndex("accounts_company_code_uidx").on(t.companyId, t.code),
     index("accounts_company_idx").on(t.companyId),
     index("accounts_branch_idx").on(t.branchId),
     index("accounts_type_idx").on(t.type),
@@ -244,6 +268,7 @@ export const parties = pgTable(
   },
   (t) => [
     index("parties_type_idx").on(t.type),
+    index("parties_company_type_name_idx").on(t.companyId,t.type,t.name,t.id),
     index("parties_name_idx").on(t.name),
     index("parties_city_idx").on(t.city),
     index("parties_salesman_idx").on(t.salesmanId),
@@ -478,6 +503,8 @@ export const documents = pgTable(
   (t) => [
     uniqueIndex("documents_docno_uidx").on(t.docNo),
     index("documents_doctype_idx").on(t.docType),
+    index("documents_scope_type_date_idx").on(t.companyId,t.branchId,t.docType,t.date,t.id),
+    index("documents_scope_party_date_idx").on(t.companyId,t.branchId,t.partyId,t.date,t.id),
     index("documents_date_idx").on(t.date),
     index("documents_party_idx").on(t.partyId),
     index("documents_status_idx").on(t.status),
@@ -588,6 +615,7 @@ export const vouchers = pgTable(
   (t) => [
     uniqueIndex("vouchers_no_uidx").on(t.voucherNo),
     index("vouchers_type_idx").on(t.voucherType),
+    index("vouchers_scope_party_date_idx").on(t.companyId,t.branchId,t.partyId,t.date,t.id),
     index("vouchers_date_idx").on(t.date),
     index("vouchers_party_idx").on(t.partyId),
     index("vouchers_company_idx").on(t.companyId),
@@ -790,6 +818,7 @@ export const stockLedger = pgTable(
   },
   (t) => [
     index("stock_ledger_item_idx").on(t.itemId),
+    index("stock_scope_item_warehouse_date_idx").on(t.companyId,t.branchId,t.itemId,t.warehouseId,t.date,t.id),
     index("stock_ledger_date_idx").on(t.date),
     index("stock_ledger_doctype_idx").on(t.docType),
     index("stock_ledger_doc_idx").on(t.documentId),
@@ -950,3 +979,28 @@ export type Item = typeof items.$inferSelect;
 export type Document = typeof documents.$inferSelect;
 export type TaxSettings = typeof taxSettings.$inferSelect;
 export type FbrSettings = typeof fbrSettings.$inferSelect;
+
+/** Durable, tenant-local receipt for each financial import; prevents re-posting on retries. */
+export const importReferences = pgTable("import_references", {
+  id: serial("id").primaryKey(),
+  companyId: integer("company_id").notNull().references(() => companies.id, {onDelete:"restrict"}),
+  branchId: integer("branch_id").notNull().references(() => branches.id, {onDelete:"restrict"}),
+  entity: varchar("entity",{length:24}).notNull(),
+  externalRef: varchar("external_ref",{length:120}).notNull(),
+  fingerprint: varchar("fingerprint",{length:64}).notNull(),
+  sourceNo: varchar("source_no",{length:120}),
+  localNo: varchar("local_no",{length:40}),
+  userId: integer("user_id").references(() => users.id,{onDelete:"set null"}),
+  createdAt: timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+}, t=>[uniqueIndex("import_reference_scope_uidx").on(t.companyId,t.branchId,t.entity,t.externalRef)]);
+
+/** A tenant must have been enrolled as demo at initial provisioning to be eligible for one-way activation. */
+export const tenantLifecycle = pgTable("tenant_lifecycle", {
+  id: integer("id").primaryKey().default(1),
+  tenantSlug: varchar("tenant_slug",{length:63}).notNull(),
+  mode: varchar("mode",{length:12}).notNull(),
+  createdAt: timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+  activatedAt: timestamp("activated_at",{withTimezone:true}),
+  activatedBy: integer("activated_by").references(()=>users.id,{onDelete:"set null"}),
+  activationSummary: jsonb("activation_summary"),
+}, t=>[check("tenant_lifecycle_singleton_chk",sql`${t.id}=1`),check("tenant_lifecycle_mode_chk",sql`${t.mode} in ('demo','live')`)]);

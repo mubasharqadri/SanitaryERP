@@ -1,3 +1,4 @@
+import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { items } from "@/db/schema";
@@ -66,7 +67,7 @@ async function rowsWithCounts(key: LookupKey, su: ScopedUser) {
   return rows.map((r) => ({ ...r, itemCount: cmap.get(r.id) ?? 0 }));
 }
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -101,7 +102,7 @@ async function requireItemEditor(user: Awaited<ReturnType<typeof getSessionUser>
   return null;
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -133,7 +134,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   }
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -175,7 +176,7 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   }
 }
 
-export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -200,3 +201,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
     return NextResponse.json({ error: e instanceof Error ? e.message : "Delete failed" }, { status: 400 });
   }
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);
+export const DELETE = tenantRoute(handleDELETE);

@@ -1,7 +1,9 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption, withTenantFileName } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
+import { defaultAitSection, hasDocumentLineIdentity, requiresStockWarehouse } from "@/lib/document-validation";
 
 const num = (v: unknown) => (v === null || v === undefined || v === "" ? 0 : Number(v) || 0);
 
@@ -100,7 +102,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const isPurchase = docType === "PO" || docType === "PINV" || docType === "PRET";
   const party = (partyData?.parties ?? []).find((p) => String(p.id) === h.partyId) ?? null;
   const filer: string = h.buyerFilerStatus || party?.filerStatus || "non_filer";
-  const aitSection = h.aitSection || tax?.defaultAitSection || "goods";
+  const aitSection = defaultAitSection(h.aitSection, tax?.defaultAitSection);
   const stRate = h.taxExempt ? 0 : (h.salesTaxRate !== "" ? Number(h.salesTaxRate) : Number(tax?.salesTaxRate ?? 18));
 
   // Filter linked invoice candidates to only those matching current party
@@ -113,13 +115,13 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const lineCalc = lines.map((l) => {
     const g = l.qty * l.rate;
     const taxable = Math.round((g - (g * (l.discountPct ?? 0)) / 100) * 100) / 100;
-    const exempt = isAdj ? true : !!l.taxExempt;
+    const exempt = isAdj || h.taxExempt || !!l.taxExempt;
     const r = exempt ? 0 : (l.salesTaxRate === undefined || l.salesTaxRate === "" ? globalRate : Number(l.salesTaxRate));
     const st = Math.round(((taxable * r) / 100) * 100) / 100;
     const fr = ftAllowed && !exempt && taxable > 0 ? Number(tax?.furtherTaxRate ?? 4) : 0;
     const ft = Math.round((((taxable + st) * fr) / 100) * 100) / 100;
-    const sec = isAdj ? "none" : (l.aitSection === "none" ? "none" : (l.aitSection && l.aitSection !== "" ? l.aitSection : (tax?.enableAit === false ? "none" : (tax?.defaultAitSection ?? "goods"))));
-    const ar = !sec || sec === "none" ? 0 : (l.aitRate !== undefined && l.aitRate !== "" ? Number(l.aitRate) : aitRate(tax, sec, filer));
+    const sec = isAdj || !tax?.enableAit ? "none" : defaultAitSection(l.aitSection, aitSection);
+    const ar = sec === "none" || (exempt && (l.aitRate === undefined || l.aitRate === "")) ? 0 : (l.aitRate !== undefined && l.aitRate !== "" ? Number(l.aitRate) : aitRate(tax, sec, filer));
     const at = Math.round(((taxable * ar) / 100) * 100) / 100;
     return { taxable, st, ft, total: taxable + st + ft, ait: at };
   });
@@ -136,7 +138,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const svcTotal = lines.reduce((a, l, i) => a + ((l.itemType || "goods") === "services" ? lineCalc[i].taxable : 0), 0);
   const aitTotal = lineCalc.reduce((a, c) => a + c.ait, 0);
   const ftRate = ftAllowed ? Number(tax?.furtherTaxRate ?? 4) : 0;
-  const aitR = !tax?.enableAit || aitSection === "none" ? 0 : (h.aitRateOverride !== "" ? Number(h.aitRateOverride) : aitRate(tax, aitSection, filer));
+  const aitR = subtotal > 0 ? Math.round((aitTotal / subtotal) * 10000) / 100 : 0;
   const aitAmt = Math.round(aitTotal * 100) / 100;
   const netPayable = isAdj ? grand : Math.max(0, Math.round((grand - aitAmt) * 100) / 100);
 
@@ -248,8 +250,10 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   }
 
   async function save() {
-    const usable = lines.filter((l) => l.itemId || (l.description ?? "").trim() || num(l.qty) > 0 || num(l.rate) > 0);
+    const usable = lines.filter(hasDocumentLineIdentity);
+    if (lines.some(l => !hasDocumentLineIdentity(l) && (num(l.rate) !== 0 || (num(l.qty) !== 1 && num(l.qty) !== 0)))) return setMsg("!Choose an item or description for each entered line");
     if (!usable.length) return setMsg("!Add at least one line item");
+    if (requiresStockWarehouse(docType, usable) && !h.warehouseId) return setMsg("!Select a warehouse before posting stock movement");
     const blankDropped = lines.length - usable.length;
     try {
       const isEdit = editId !== null;
@@ -284,7 +288,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       if (res.document?.id) {
         try { setViewKind("doc"); setView(await api(`/api/documents?id=${res.document.id}`)); } catch { /* list still shows it */ }
       }
-      let m = `${isEdit ? "Updated" : "Saved"} ${res.document?.docNo ?? "Document"} ✓ Net payable Rs ${money(res.netPayable ?? grand)}`;
+      let m = `${isEdit ? "Updated" : "Saved"} ${res.document?.docNo ?? "Document"} ✓ Net payable Rs ${money(res.netPayable ?? netPayable)}`;
       if (blankDropped) m += ` · ${blankDropped} empty row(s) skipped`;
       if (res.fbr) m += res.fbr.ok ? ` · 📡 FBR ${res.fbr.fbrInvoiceNo} ✓` : ` · 📡 FBR failed: ${(res.fbr.errors ?? []).join("; ")}`;
       setMsg(m);
@@ -376,13 +380,9 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       <tbody>${rows}
       <tr><td colspan="3"><b>Total</b></td><td><b>${Math.round(totQty * 100) / 100}</b></td><td colspan="5"></td><td><b>${Math.round(totNet * 100) / 100}</b></td><td><b>${Math.round(totST * 100) / 100}</b></td><td></td></tr>
       <tr><td colspan="9"><b>Grand Total</b></td><td colspan="3"><b>${num(d.grandTotal)}</b></td></tr>
+      ${num(d.aitAmount)>0 ? '<tr><td colspan="9">Less AIT</td><td colspan="3">'+(-num(d.aitAmount))+'</td></tr><tr><td colspan="9"><b>Net Payable</b></td><td colspan="3"><b>'+Math.max(0,r2(num(d.grandTotal)-num(d.aitAmount)))+'</b></td></tr>' : ""}
       </tbody></table></body></html>`;
-    const blob = new Blob(["\ufeff" + html], { type: "application/vnd.ms-excel" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = withTenantFileName(`${d.docNo}.xls`);
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    void exportHtmlXlsx(html, withTenantFileName(`${d.docNo}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
   const isWalkin = !!party && party.name.toLowerCase().includes("walk-in");
   const isRet = docType === "SRET" || docType === "PRET";
@@ -1203,7 +1203,8 @@ function ThermalInvoicePrint({
   const totST = lines.reduce((a, l) => a + num(l.salesTax), 0);
   const totQty = lines.reduce((a, l) => a + num(l.qty), 0);
   const charges = num(d.transportCharges) + num(d.laborCharges);
-  const grand = num(d.grandTotal) || r2(net + totST + num(d.furtherTax) + charges - num(d.aitAmount));
+  const grand = d.grandTotal == null ? r2(net + totST + num(d.furtherTax) + charges) : num(d.grandTotal);
+  const payable = d.docType === "ADJ" ? grand : Math.max(0, r2(grand - num(d.aitAmount)));
   const sep = <div className="border-t border-dashed border-slate-900 my-1.5" />;
   const dispParty = cust ? (d.walkinName || "WALK-IN CUSTOMER") : partyName;
   return (
@@ -1243,9 +1244,12 @@ function ThermalInvoicePrint({
       {num(d.furtherTax) > 0 && <div className="flex justify-between"><span>Further Tax</span><span>{money(num(d.furtherTax))}</span></div>}
       {num(d.transportCharges) > 0 && <div className="flex justify-between"><span>Transport</span><span>{money(num(d.transportCharges))}</span></div>}
       {num(d.laborCharges) > 0 && <div className="flex justify-between"><span>Labor</span><span>{money(num(d.laborCharges))}</span></div>}
-      {num(d.aitAmount) > 0 && <div className="flex justify-between"><span>Less AIT u/s 153</span><span>-{money(num(d.aitAmount))}</span></div>}
-      <div className="mt-0.5 flex justify-between border-y border-slate-900 py-0.5 text-[14px] font-extrabold"><span>GRAND TOTAL</span><span>{money(grand)}</span></div>
-      <div className="text-center text-[10px] italic">{(grand < 0 ? "LESS " : "") + amountInWords(Math.abs(grand)).toUpperCase()} ONLY</div>
+      {num(d.aitAmount) > 0 && <>
+        <div className="flex justify-between"><span>Grand Total (before AIT)</span><span>{money(grand)}</span></div>
+        <div className="flex justify-between"><span>Less AIT u/s 153</span><span>-{money(num(d.aitAmount))}</span></div>
+      </>}
+      <div className="mt-0.5 flex justify-between border-y border-slate-900 py-0.5 text-[14px] font-extrabold"><span>{num(d.aitAmount)>0?"NET PAYABLE":"GRAND TOTAL"}</span><span>{money(payable)}</span></div>
+      <div className="text-center text-[10px] italic">{(payable < 0 ? "LESS " : "") + amountInWords(Math.abs(payable)).toUpperCase()} ONLY</div>
       {num(d.paidAmount) > 0 && <div className="flex justify-between"><span>Paid ({d.paymentMode})</span><span>{money(num(d.paidAmount))}</span></div>}
       {(d.biltyNo || d.driverName) && (
         <div className="mt-1 text-[11px]">
@@ -1299,7 +1303,8 @@ function DocumentPrint({
   const totAIT = Number(d.aitAmount ?? 0);
   const charges = Number(d.transportCharges ?? 0) + Number(d.laborCharges ?? 0);
   const netTotal = r2(totNet + totST + totFT + charges);
-  const grand = Number(d.grandTotal ?? 0) || r2(netTotal - totAIT);
+  const grand = d.grandTotal == null ? netTotal : num(d.grandTotal);
+  const payable = d.docType === "ADJ" ? grand : Math.max(0, r2(grand - totAIT));
 
   const b = "border border-slate-900";
   const cell = compact ? `${b} px-1 py-0.5 align-top` : `${b} px-1.5 py-1 align-top`;
@@ -1430,12 +1435,14 @@ function DocumentPrint({
         {totFT > 0 && <SumRow label="Further Tax u/s 3(1A)" value={totFT} />}
         {Number(d.transportCharges ?? 0) > 0 && <SumRow label="Transport Charges" value={Number(d.transportCharges)} />}
         {Number(d.laborCharges ?? 0) > 0 && <SumRow label="Labor Charges" value={Number(d.laborCharges)} />}
-        <SumRow label="Net Total" value={netTotal} bold />
-        {totAIT > 0 && <SumRow label="Less AIT u/s 153 (withholding)" value={-totAIT} />}
+        {totAIT > 0 && <>
+          <SumRow label="Grand Total (before AIT)" value={grand} bold />
+          <SumRow label="Less AIT u/s 153 (withholding)" value={-totAIT} />
+        </>}
         <div className={`mt-1 flex items-center justify-between border-2 border-slate-900 px-2 py-1 font-extrabold`}>
-          <span>Grand Total :</span><span>{money(grand)}</span>
+          <span>{totAIT>0?"Net Payable :":"Grand Total :"}</span><span>{money(payable)}</span>
         </div>
-        <div className="mt-0.5 text-right text-[10px] italic">{grand < 0 ? "LESS " : ""}{amountInWords(Math.abs(grand)).toUpperCase()} ONLY</div>
+        <div className="mt-0.5 text-right text-[10px] italic">{payable < 0 ? "LESS " : ""}{amountInWords(Math.abs(payable)).toUpperCase()} ONLY</div>
       </div>
 
       {/* ---- Footer: posted by + signature ---- */}

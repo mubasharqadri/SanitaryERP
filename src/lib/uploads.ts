@@ -55,3 +55,31 @@ export function uploadDirectoryForTenant(tenant: string): string {
 export function legacyUploadDirectory(): string {
   return join(/*turbopackIgnore: true*/ process.cwd(), "public", "uploads");
 }
+
+/** Content signature checks keep a spoofed browser MIME type from being treated
+ * as an inline image/document. Archives are never extracted on the server; this
+ * is format validation, not malware scanning. */
+export function uploadSignatureMatches(mime: string, data: Uint8Array): boolean {
+  const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const has = (signature: number[], offset=0) => b.length >= offset + signature.length &&
+    b.subarray(offset, offset + signature.length).equals(Buffer.from(signature));
+  switch (mime) {
+    case "image/jpeg": case "image/jpg": return has([0xff,0xd8,0xff]);
+    case "image/png": return has([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+    case "image/gif": return ["GIF87a","GIF89a"].includes(b.subarray(0,6).toString("ascii"));
+    case "image/webp": return b.length >= 12 && b.subarray(0,4).toString("ascii")==="RIFF" && b.subarray(8,12).toString("ascii")==="WEBP";
+    case "image/bmp": return has([0x42,0x4d]);
+    case "application/pdf": return b.subarray(0,5).toString("ascii")==="%PDF-";
+    case "application/vnd.ms-excel": case "application/msword":
+      return has([0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1]);
+    case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+    case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+    case "application/zip": case "application/x-zip-compressed":
+      return has([0x50,0x4b,0x03,0x04]) || has([0x50,0x4b,0x05,0x06]) || has([0x50,0x4b,0x07,0x08]);
+    case "text/csv": case "text/plain":
+      try {
+        return !b.includes(0) && new TextDecoder("utf-8",{fatal:true}).decode(b).length > 0;
+      } catch { return false; }
+    default: return false;
+  }
+}

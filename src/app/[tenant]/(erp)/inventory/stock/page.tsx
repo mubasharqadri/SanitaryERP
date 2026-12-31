@@ -1,4 +1,5 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useMemo, useState } from "react";
 import { api, useApi, PageHead, Table, Badge, money, Btn, inputCls, SearchSelect, Modal, LetterheadPrintWrapper, type SearchOption, withTenantFileName } from "@/components/erp";
 
@@ -60,10 +61,7 @@ export default function StockPage() {
     const el = document.getElementById("stock-print-inner");
     if (!el) return;
     const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="utf-8"/><style>table{border-collapse:collapse}th,td{border:1px solid #cbd5e1;padding:5px;font-family:Arial}th{background:#f1f5f9}</style></head><body><h2>Stock Report (${from} to ${to})</h2>${el.innerHTML}</body></html>`;
-    const url = URL.createObjectURL(new Blob([html], { type: "application/vnd.ms-excel" }));
-    const a = document.createElement("a");
-    a.href = url; a.download = withTenantFileName(`stock_report_${from}_${to}.xls`);
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    void exportHtmlXlsx(html, withTenantFileName(`stock_report_${from}_${to}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
 
   async function openReturns(r: Row) {
@@ -77,10 +75,7 @@ export default function StockPage() {
     const el = document.getElementById("returns-inner");
     if (!el) return;
     const html = `<html><head><meta charset="utf-8"/><style>table{border-collapse:collapse}th,td{border:1px solid #cbd5e1;padding:5px;font-family:Arial}</style></head><body><h2>Return Invoices — ${retFor?.item.name}</h2>${el.innerHTML}</body></html>`;
-    const url = URL.createObjectURL(new Blob([html], { type: "application/vnd.ms-excel" }));
-    const a = document.createElement("a");
-    a.href = url; a.download = withTenantFileName(`returns_${retFor?.item.code}.xls`);
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    void exportHtmlXlsx(html, withTenantFileName(`returns_${retFor?.item.code}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
 
   return (

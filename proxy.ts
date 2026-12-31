@@ -12,7 +12,7 @@ import type { NextRequest } from "next/server";
 const PROTECTED_SECTIONS = ["dashboard", "customers", "vendors", "inventory", "pos", "accounts", "reports", "settings", "audit-log"];
 const RESERVED_FIRST_SEGMENTS = new Set(["api", "uploads", "_next", "favicon.ico"]);
 
-export function middleware(req: NextRequest) {
+export function proxy(req: NextRequest) {
   const path = req.nextUrl.pathname;
   const segments = path.split("/").filter(Boolean);
   const tenant = segments[0];

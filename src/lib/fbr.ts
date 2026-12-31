@@ -19,10 +19,11 @@ import { validateNTN, validateSTRN } from "@/lib/tax";
 
 export const FBR_DOC_TYPES = ["SINV", "POS", "SRET"] as const;
 
-export async function getFbrSettings(): Promise<FbrSettings> {
-  const rows = await db.select().from(fbrSettings).limit(1);
+export async function getFbrSettings(companyId:number|null|undefined): Promise<FbrSettings> {
+  if(!companyId)throw new Error("Select a company before configuring FBR");
+  const rows = await db.select().from(fbrSettings).where(eq(fbrSettings.companyId,companyId)).limit(1);
   if (rows[0]) return rows[0];
-  const comps = await db.select().from(companies).limit(1);
+  const comps = await db.select().from(companies).where(eq(companies.id,companyId)).limit(1);
   const c = comps[0];
   const created = await db
     .insert(fbrSettings)
@@ -92,10 +93,10 @@ export function validateFbrPayload(p: FbrPayload): { errors: string[]; warnings:
 }
 
 export async function buildFbrPayload(docId: number): Promise<{ payload: FbrPayload; settings: FbrSettings } | { error: string }> {
-  const settings = await getFbrSettings();
   const dRows = await db.select().from(documents).where(eq(documents.id, docId)).limit(1);
   const doc = dRows[0];
   if (!doc) return { error: "Document not found." };
+  const settings=await getFbrSettings(doc.companyId);
   if (!(FBR_DOC_TYPES as readonly string[]).includes(doc.docType)) {
     return { error: `Doc type ${doc.docType} is not FBR-reportable (only SINV, POS, SRET).` };
   }

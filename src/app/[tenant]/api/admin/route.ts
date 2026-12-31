@@ -1,16 +1,32 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
-import { db } from "@/db";
-import { users, permissions, salesmen, letterheads, companies, currencies, warehouses, branches, auditLog, incentives, documents, vouchers, stockLedger } from "@/db/schema";
+import { db, type DbExecutor } from "@/db";
+import { users, permissions, salesmen, letterheads, companies, currencies, warehouses, branches, auditLog, incentives, documents, vouchers, stockLedger, authSessions } from "@/db/schema";
 import { eq, desc, sql, and } from "drizzle-orm";
-import { hashPassword, MENU_KEYS } from "@/lib/auth";
+import { hashPassword, newPasswordIsValid, MENU_KEYS } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
-import { ensureSeed } from "@/lib/seed";
+import { ensureSeed, provisionCompanyChart } from "@/lib/seed";
 import { audit } from "@/lib/posting";
-import { scopedWhere, type ScopedUser } from "@/lib/scope";
+import { resolveWriteScope, scopedWhere, type ScopedUser } from "@/lib/scope";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+const USER_ROLES = new Set(["admin","manager","cashier","user"]);
+const positiveId = (value: unknown) => { const n = Number(value); return Number.isSafeInteger(n) && n>0?n:null; };
+
+async function checkUserScope(role:string,companyId:number|null,branchId:number|null,executor:DbExecutor=db):Promise<string|null>{
+  if (!USER_ROLES.has(role)) return "Invalid user role.";
+  if (role!=="admin" && (!companyId || !branchId)) return "Assign staff to an active company and branch.";
+  if (companyId && !(await executor.select({id:companies.id}).from(companies).where(eq(companies.id,companyId)).limit(1))[0]) return "Selected company not found.";
+  if (branchId && (!companyId || !(await executor.select({id:branches.id}).from(branches).where(and(eq(branches.id,branchId),eq(branches.companyId,companyId),eq(branches.active,true))).limit(1))[0])) return "Branch must be active and belong to that company.";
+  return null;
+}
+
+function userInputTextValid(value:unknown,max:number){return typeof value==="string"&&value.trim().length>0&&value.length<=max;}
+
+
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -58,10 +74,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
     return NextResponse.json({ rows: await db.select().from(warehouses).where(w) });
   }
   if (entity === "incentives") {
+    if (!(await permitted(user, "commission"))) return forbidden();
     const w = scopedWhere(scopeUser, incentives.companyId, incentives.branchId, { branchOperational: true });
     return NextResponse.json({ rows: await db.select().from(incentives).where(w).orderBy(desc(incentives.date)).limit(200) });
   }
   if (entity === "audit") {
+    if (!(await permitted(user, "audit_log"))) return forbidden();
     const w = scopedWhere(scopeUser, auditLog.companyId, auditLog.branchId, { branchOperational: true });
     const rows = await db.select().from(auditLog).where(w).orderBy(desc(auditLog.id)).limit(300);
     return NextResponse.json({ rows });
@@ -69,7 +87,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ error: "Unknown entity" }, { status: 400 });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -79,12 +97,18 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   const entity = body.entity as string;
   const d = body.data ?? {};
   if (entity === "users") {
-    if (!d.password) return NextResponse.json({ error: "Password is required for a new user" }, { status: 400 });
+    if (!newPasswordIsValid(d.password)) return NextResponse.json({error:"Choose a password of at least 12 characters (maximum 1024 UTF-8 bytes)."}, {status:400});
+    if (!userInputTextValid(d.username,60) || (d.fullName && !userInputTextValid(d.fullName,120))) return NextResponse.json({error:"Enter a valid username and full name."},{status:400});
+    if (d.active!==undefined && typeof d.active!=="boolean") return NextResponse.json({error:"Invalid user status."},{status:400});
+    const role=d.role??"user", companyId=positiveId(d.companyId), branchId=positiveId(d.branchId);
+    if ((d.companyId!=null&&d.companyId!==""&&!companyId)||(d.branchId!=null&&d.branchId!==""&&!branchId)) return NextResponse.json({error:"Invalid company or branch."},{status:400});
+    const scopeError=await checkUserScope(role,companyId,branchId);
+    if(scopeError)return NextResponse.json({error:scopeError},{status:400});
     try {
       const rows = await db.insert(users).values({
-        username: d.username, passwordHash: hashPassword(d.password),
-        fullName: d.fullName || d.username, role: d.role || "user",
-        companyId: d.companyId ? Number(d.companyId) : null, branchId: d.branchId ? Number(d.branchId) : null, active: d.active ?? true,
+        username: d.username.trim(), passwordHash: hashPassword(d.password),
+        fullName: d.fullName?.trim() || d.username.trim(), role,
+        companyId, branchId, active: d.active ?? true,
       }).returning();
       await audit(user.id, user.username, "create", "users", String(rows[0].id), { username: d.username });
       return NextResponse.json({ row: { ...rows[0], passwordHash: undefined } });
@@ -134,16 +158,27 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     return NextResponse.json({ row: rows[0] });
   }
   if (entity === "companies") {
-    if (d.isDefault) await db.update(companies).set({ isDefault: false });
-    const rows = await db.insert(companies).values({ name: d.name, address: d.address || null, phone: d.phone || null, email: d.email || null, ntn: d.ntn || null, strn: d.strn || null, baseCurrencyId: d.baseCurrencyId ? Number(d.baseCurrencyId) : null, isDefault: !!d.isDefault, documents: d.documents || null }).returning();
-    return NextResponse.json({ row: rows[0] });
+    const row=await db.transaction(async tx=>{
+      if(d.isDefault) await tx.update(companies).set({isDefault:false});
+      const c=(await tx.insert(companies).values({name:d.name,address:d.address||null,phone:d.phone||null,email:d.email||null,ntn:d.ntn||null,strn:d.strn||null,baseCurrencyId:d.baseCurrencyId?Number(d.baseCurrencyId):null,isDefault:!!d.isDefault,documents:d.documents||null}).returning())[0];
+      const b=(await tx.insert(branches).values({companyId:c.id,code:"HO",name:"Head Office",isHeadOffice:true,active:true}).returning())[0];
+      await provisionCompanyChart(tx,c.id,b.id);
+      await audit(user.id,user.username,"create","companies",String(c.id),{name:c.name},tx);
+      return c;
+    });
+    return NextResponse.json({row});
   }
   if (entity === "currencies") {
     const rows = await db.insert(currencies).values({ code: d.code, name: d.name, symbol: d.symbol || "Rs", rateToBase: String(d.rateToBase ?? 1), isBase: !!d.isBase }).returning();
     return NextResponse.json({ row: rows[0] });
   }
   if (entity === "warehouses") {
-    const rows = await db.insert(warehouses).values({ companyId: d.companyId ? Number(d.companyId) : null, code: d.code, name: d.name, address: d.address || null, active: d.active ?? true }).returning();
+    if(!userInputTextValid(d.code,20)||!userInputTextValid(d.name,120))return NextResponse.json({error:"Warehouse code and name are required."},{status:400});
+    let scope;
+    try {scope=await resolveWriteScope(user as ScopedUser,d.companyId?Number(d.companyId):undefined,d.branchId?Number(d.branchId):undefined);}
+    catch {return NextResponse.json({error:"Select a valid company and branch first."},{status:400});}
+    const rows = await db.insert(warehouses).values({ companyId:scope.companyId,branchId:scope.branchId,code: d.code.trim(), name: d.name.trim(), address: d.address || null, active: d.active ?? true }).returning();
+    await audit(user.id,user.username,"create","warehouses",String(rows[0].id),{code:rows[0].code,...scope});
     return NextResponse.json({ row: rows[0] });
   }
   if (entity === "incentives") {
@@ -153,7 +188,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   return NextResponse.json({ error: "Unknown entity" }, { status: 400 });
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -164,16 +199,35 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   const d = body.data ?? {};
   const id = Number(body.id);
   if (entity === "users") {
-    await db.update(users).set({
-      fullName: d.fullName, role: d.role, active: d.active,
-      ...(d.picture !== undefined ? { picture: d.picture || null } : {}),
-      ...(d.password ? { passwordHash: hashPassword(d.password) } : {}),
-      companyId: d.companyId === null || d.companyId === "" ? null : (d.companyId ? Number(d.companyId) : undefined),
-      branchId: d.branchId === null || d.branchId === "" ? null : (d.branchId ? Number(d.branchId) : undefined),
-      updatedAt: new Date(),
-    }).where(eq(users.id, id));
-    await audit(user.id, user.username, "update", "users", String(id), { username: d.username });
-    return NextResponse.json({ ok: true });
+    if (!positiveId(id)) return NextResponse.json({error:"Invalid user."},{status:400});
+    if (d.password!==undefined && d.password!=="" && !newPasswordIsValid(d.password)) return NextResponse.json({error:"Choose a password of at least 12 characters (maximum 1024 UTF-8 bytes)."}, {status:400});
+    if ((d.fullName!==undefined && !userInputTextValid(d.fullName,120)) || (d.active!==undefined && typeof d.active!=="boolean")) return NextResponse.json({error:"Invalid user details."},{status:400});
+    const result=await db.transaction(async tx=>{
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext('erp-admin-user-management'))`);
+      const actor=(await tx.select({id:users.id}).from(users).where(and(eq(users.id,user.id),eq(users.role,"admin"),eq(users.active,true))).limit(1))[0];
+      if(!actor)return {error:"Your administrator access is no longer active.",status:403};
+      const old=(await tx.select().from(users).where(eq(users.id,id)).limit(1))[0];
+      if(!old)return {error:"User not found.",status:404};
+      const role=d.role??old.role, active=d.active??old.active;
+      const companyId=d.companyId===undefined?old.companyId:positiveId(d.companyId);
+      const branchId=d.branchId===undefined?old.branchId:positiveId(d.branchId);
+      if ((d.companyId!=null&&d.companyId!==""&&!companyId)||(d.branchId!=null&&d.branchId!==""&&!branchId))return {error:"Invalid company or branch.",status:400};
+      const scopeError=await checkUserScope(role,companyId,branchId,tx);
+      if(scopeError)return {error:scopeError,status:400};
+      if(id===user.id && (role!=="admin"||!active))return {error:"You cannot disable or demote your current administrator account.",status:400};
+      await tx.update(users).set({
+        fullName: d.fullName?.trim(), role, active, companyId, branchId,
+        ...(d.picture !== undefined ? { picture: d.picture || null } : {}),
+        ...(d.password ? { passwordHash: hashPassword(d.password) } : {}),
+        updatedAt:new Date(),
+      }).where(eq(users.id,id));
+      // Explicit revocation complements session fingerprints and prevents
+      // old sessions from accumulating after password/role/account changes.
+      await tx.delete(authSessions).where(eq(authSessions.userId,id));
+      await audit(user.id,user.username,"update","users",String(id),{username:old.username,role,active,companyId,branchId},tx);
+      return {status:200};
+    });
+    return result.error?NextResponse.json({error:result.error},{status:result.status}):NextResponse.json({ok:true});
   }
   if (entity === "branches") {
     const existing = await db.select().from(branches).where(eq(branches.id, id)).limit(1);
@@ -210,13 +264,15 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
     return NextResponse.json({ ok: true });
   }
   if (entity === "warehouses") {
-    await db.update(warehouses).set({ code: d.code, name: d.name, address: d.address, active: d.active }).where(eq(warehouses.id, id));
+    const row=(await db.update(warehouses).set({code:d.code,name:d.name,address:d.address,active:d.active}).where(and(eq(warehouses.id,id),scopedWhere(user as ScopedUser,warehouses.companyId,warehouses.branchId,{branchOperational:true}))).returning({id:warehouses.id}))[0];
+    if(!row)return NextResponse.json({error:"Warehouse not found in selected company/branch."},{status:404});
+    await audit(user.id,user.username,"update","warehouses",String(id),{active:d.active});
     return NextResponse.json({ ok: true });
   }
   return NextResponse.json({ error: "Unknown entity" }, { status: 400 });
 }
 
-export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -225,7 +281,18 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
   const url = new URL(req.url);
   const entity = url.searchParams.get("entity") ?? "";
   const id = Number(url.searchParams.get("id"));
-  if (entity === "users") { await db.delete(users).where(eq(users.id, id)); await audit(user.id, user.username, "delete", "users", String(id), {}); }
+  if (entity === "users") {
+    if(id===user.id)return NextResponse.json({error:"You cannot delete your current administrator account."},{status:400});
+    const allowed=await db.transaction(async tx=>{
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext('erp-admin-user-management'))`);
+      const actor=(await tx.select({id:users.id}).from(users).where(and(eq(users.id,user.id),eq(users.role,"admin"),eq(users.active,true))).limit(1))[0];
+      if(!actor)return false;
+      await tx.delete(users).where(eq(users.id,id));
+      await audit(user.id,user.username,"delete","users",String(id),{},tx);
+      return true;
+    });
+    if(!allowed)return NextResponse.json({error:"Your administrator access is no longer active."},{status:403});
+  }
   else if (entity === "branches") {
     const b = await db.select().from(branches).where(eq(branches.id, id)).limit(1);
     if (!b[0]) return NextResponse.json({ error: "Branch not found." }, { status: 404 });
@@ -246,7 +313,18 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
   else if (entity === "letterheads") await db.delete(letterheads).where(eq(letterheads.id, id));
   else if (entity === "companies") await db.delete(companies).where(eq(companies.id, id));
   else if (entity === "currencies") await db.delete(currencies).where(eq(currencies.id, id));
-  else if (entity === "warehouses") await db.delete(warehouses).where(eq(warehouses.id, id));
+  else if (entity === "warehouses") {
+    // Always deactivate rather than deleting: historic warehouse references
+    // use ON DELETE SET NULL, which would manufacture unassigned stock.
+    const row=(await db.update(warehouses).set({active:false}).where(and(eq(warehouses.id,id),scopedWhere(user as ScopedUser,warehouses.companyId,warehouses.branchId,{branchOperational:true}))).returning({id:warehouses.id}))[0];
+    if(!row)return NextResponse.json({error:"Warehouse not found in selected company/branch."},{status:404});
+    await audit(user.id,user.username,"deactivate","warehouses",String(id),{preservesHistory:true});
+  }
   else return NextResponse.json({ error: "Unknown entity" }, { status: 400 });
   return NextResponse.json({ ok: true });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);
+export const DELETE = tenantRoute(handleDELETE);

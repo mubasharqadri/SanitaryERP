@@ -1,3 +1,5 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { salesmen, parties, documents, vouchers, voucherLines, paymentPromises, recoverySchedules, recoverySheets, recoveryEntries } from "@/db/schema";
@@ -47,11 +49,12 @@ async function loadBooks(user: SessionUser) {
   return { docs, vchs };
 }
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "recovery"))) return forbidden();
   await ensureSeed();
   const url = new URL(req.url);
   const view = url.searchParams.get("view") ?? "day";
@@ -177,11 +180,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "recovery", "edit"))) return forbidden();
   await ensureSeed();
   const body = await req.json().catch(() => ({}));
   const action = String(body.action || "sheet");
@@ -225,8 +229,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     if (!sheetRows[0]) return NextResponse.json({ error: "Sheet not found" }, { status: 404 });
     const sheet = sheetRows[0];
     const result = await db.transaction(async (tx) => {
-      const cashId = await accountIdByCode("1001", tx);
-      const recvId = await accountIdByCode("1100", tx);
+      const cashId = await accountIdByCode("1001", tx, sheet.companyId);
+      const recvId = await accountIdByCode("1100", tx, sheet.companyId);
       if (!cashId || !recvId) throw new Error("Missing system account: 1001 / 1100");
       const allEntries = await tx.select().from(recoveryEntries).where(eq(recoveryEntries.sheetId, sheetId));
       const byId = new Map(allEntries.map((e) => [e.id, e]));
@@ -363,8 +367,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch" }, { status: 400 }); }
 
   const result = await db.transaction(async (tx) => {
-    const cashId = await accountIdByCode("1001", tx);
-    const recvId = await accountIdByCode("1100", tx);
+    const cashId = await accountIdByCode("1001", tx, writeScope.companyId);
+    const recvId = await accountIdByCode("1100", tx, writeScope.companyId);
     if (!cashId || !recvId) throw new Error("Missing system account: 1001 Cash in Hand / 1100 Accounts Receivable");
 
     const sheetRows = await tx.insert(recoverySheets).values({
@@ -437,3 +441,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
     results: result.results,
   });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);

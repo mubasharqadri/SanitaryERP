@@ -1,4 +1,5 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useState } from "react";
 import { useApi, PageHead, Table, money, Btn, inputCls, LetterheadPrintWrapper, withTenantFileName } from "@/components/erp";
 
@@ -16,10 +17,7 @@ export default function OnlineOrdersPage() {
     const el = document.getElementById("online-inner");
     if (!el) return;
     const html = `<html><head><meta charset="utf-8"/><style>table{border-collapse:collapse}th,td{border:1px solid #cbd5e1;padding:5px;font-family:Arial}</style></head><body><h2>Online Orders (${from} to ${to})</h2>${el.innerHTML}</body></html>`;
-    const url = URL.createObjectURL(new Blob([html], { type: "application/vnd.ms-excel" }));
-    const a = document.createElement("a");
-    a.href = url; a.download = withTenantFileName(`online_orders_${from}_${to}.xls`);
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    void exportHtmlXlsx(html, withTenantFileName(`online_orders_${from}_${to}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
 
   return (

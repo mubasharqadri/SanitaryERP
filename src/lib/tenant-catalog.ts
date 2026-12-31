@@ -38,8 +38,13 @@ function titleCaseSlug(slug: string): string {
     .join(" ");
 }
 
+export function tenantEnvironmentValue(slug: string, suffix: string): string | undefined {
+  const upper = slug.toUpperCase();
+  return process.env[`TENANT_${upper.replaceAll("-", "_")}_${suffix}`] ?? process.env[`TENANT_${upper}_${suffix}`];
+}
+
 function tenantDisplayName(slug: string): string {
-  const configured = process.env[`TENANT_${slug.toUpperCase()}_NAME`]?.trim();
+  const configured = tenantEnvironmentValue(slug, "NAME")?.trim();
   return configured ? configured : titleCaseSlug(slug);
 }
 
@@ -72,7 +77,7 @@ export function getTenantInfo(rawSlug: string): TenantInfo | null {
 /** Database connection string for a tenant. SECRET — never log or expose. */
 export function resolveTenantDatabaseUrl(rawSlug: string): string | undefined {
   const slug = normalizeSlug(rawSlug);
-  const perTenant = process.env[`TENANT_${slug.toUpperCase()}_DATABASE_URL`];
+  const perTenant = tenantEnvironmentValue(slug, "DATABASE_URL");
   if (perTenant) return perTenant;
   if (slug === "default") return process.env.DATABASE_URL;
   return undefined;

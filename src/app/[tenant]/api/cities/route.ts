@@ -1,8 +1,9 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { cities, areas } from "@/db/schema";
 import { eq, and, asc } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { audit } from "@/lib/posting";
@@ -10,7 +11,7 @@ import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -34,11 +35,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ cities: cityRows.map((c) => ({ ...c, areaCount: counts[c.id] ?? 0 })) });
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "cities", "create"))) return forbidden();
   await ensureSeed();
   const body = await req.json().catch(() => ({}));
   const kind = String(body.kind || "city");
@@ -72,11 +74,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ tenant: string
   }
 }
 
-export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "cities", "edit"))) return forbidden();
   const body = await req.json().catch(() => ({}));
   const kind = String(body.kind || "city");
   const id = Number(body.id);
@@ -104,11 +107,12 @@ export async function PUT(req: Request, ctx: { params: Promise<{ tenant: string 
   return NextResponse.json({ city: rows[0] });
 }
 
-export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
   const user = auth.user;
+  if (!(await permitted(user, "cities", "del"))) return forbidden();
   const url = new URL(req.url);
   let kind = url.searchParams.get("kind") ?? "city";
   let id = Number(url.searchParams.get("id"));
@@ -131,3 +135,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tenant: stri
   await audit(user.id, user.username, "delete", "cities", String(id), {});
   return NextResponse.json({ ok: true });
 }
+
+export const GET = tenantRoute(handleGET);
+export const POST = tenantRoute(handlePOST);
+export const PUT = tenantRoute(handlePUT);
+export const DELETE = tenantRoute(handleDELETE);

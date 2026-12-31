@@ -1,4 +1,5 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useApi, PageHead, Btn, Card, Field, inputCls, Table, Badge, SearchInput, money, useToast, withTenantFileName, useTenantPath } from "@/components/erp";
@@ -49,12 +50,7 @@ export default function StockStatusPage() {
       <p>Total Valuation (cost): ${s?.valuation ?? 0} &nbsp;|&nbsp; Sale Value: ${s?.saleValue ?? 0} &nbsp;|&nbsp; Items: ${s?.totalItems ?? 0} &nbsp;|&nbsp; Low: ${s?.low ?? 0} &nbsp;|&nbsp; Out: ${s?.out ?? 0} &nbsp;|&nbsp; Dead: ${s?.dead ?? 0}</p>
       <table><thead><tr><th>#</th><th>Code</th><th>Item</th><th>Item (اردو)</th><th>Category</th><th>Stock</th><th>Unit</th><th>Reorder</th><th>Status</th><th>Cost</th><th>Valuation</th><th>Sale Price</th><th>Last Purchase</th><th>Last Sale</th><th>Days Since Move</th><th>Warehouses</th></tr></thead>
       <tbody>${rws}</tbody></table></body></html>`;
-    const blob = new Blob(["\ufeff" + html], { type: "application/vnd.ms-excel" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = withTenantFileName(`stock_status_${new Date().toISOString().slice(0, 10)}.xls`);
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    void exportHtmlXlsx(html, withTenantFileName(`stock_status_${new Date().toISOString().slice(0, 10)}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
 
   const chip = (key: string, label: string, count?: number) => (

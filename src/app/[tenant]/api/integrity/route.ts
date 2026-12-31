@@ -1,18 +1,19 @@
+import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { vouchers, voucherLines, stockLedger, documents, documentLines, items, fbrSettings } from "@/db/schema";
 import { sql } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num } from "@/lib/utils";
 import { validateNTN, validateSTRN } from "@/lib/tax";
+import { negativeWarehouseStock, hasDocumentLineIdentity } from "@/lib/document-validation";
 
 type Check = { name: string; status: "pass" | "warn" | "fail"; detail: string };
 
 export const dynamic = "force-dynamic";
 
-export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -43,9 +44,14 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string
   }
   checks.push({ name: "Negative stock", status: neg ? "warn" : "pass", detail: neg ? `${neg} item(s) below zero: ${negNames.join(", ")}` : "No negative stock" });
 
+  const negativeBins = negativeWarehouseStock(allItems, moves);
+  checks.push({ name: "Negative stock by warehouse", status: negativeBins.length ? "warn" : "pass", detail: negativeBins.length ? negativeBins.length + " negative stock bucket(s): " + negativeBins.slice(0,5).map(b => b.code + " / " + (b.warehouseId === null ? "Unspecified" : "warehouse #" + b.warehouseId) + " (" + b.qty + ")").join(", ") : "No negative warehouse or unspecified stock" });
+
   // 3. document totals = lines + taxes + charges (PK: AIT is a deduction, not an addition)
   const docs = await db.select().from(documents);
   const lines = await db.select().from(documentLines);
+  const blankDocLines = lines.filter(l => !hasDocumentLineIdentity(l)).length;
+  checks.push({name:"Blank document lines",status:blankDocLines?"warn":"pass",detail:blankDocLines ? blankDocLines + " line(s) lack an item or description; review historical invoices" : "No blank document lines"});
   let badTotals = 0;
   for (const d of docs) {
     const ls = lines.filter((l) => l.documentId === d.id);
@@ -120,3 +126,5 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string
 
   return NextResponse.json({ checks, summary: { pass: checks.filter((c) => c.status === "pass").length, warn: checks.filter((c) => c.status === "warn").length, fail: checks.filter((c) => c.status === "fail").length } });
 }
+
+export const GET = tenantRoute(handleGET);

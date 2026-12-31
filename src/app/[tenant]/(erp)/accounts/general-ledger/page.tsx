@@ -1,4 +1,5 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useEffect, useState } from "react";
 import { useApi, PageHead, Table, money, Btn, inputCls, LetterheadPrintWrapper, SearchSelect, type SearchOption, withTenantFileName } from "@/components/erp";
 
@@ -85,10 +86,7 @@ export default function GeneralLedgerPage() {
     const el = document.getElementById("gl-inner");
     if (!el || !data) return;
     const html = `<html><head><meta charset="utf-8"/><style>table{border-collapse:collapse}th,td{border:1px solid #cbd5e1;padding:5px;font-family:Arial}</style></head><body><h2>General Ledger — ${data.account.code} ${data.account.name}</h2>${el.innerHTML}</body></html>`;
-    const url = URL.createObjectURL(new Blob([html], { type: "application/vnd.ms-excel" }));
-    const a = document.createElement("a");
-    a.href = url; a.download = withTenantFileName(`general_ledger_${data.account.code}.xls`);
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    void exportHtmlXlsx(html, withTenantFileName(`general_ledger_${data.account.code}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
 
   const branchLabel = branchSel === "all" ? "All Branches (Consolidated)" : branchSel === "session" ? "Session Branch" : branches.find((b) => String(b.id) === branchSel)?.name ?? "Branch";

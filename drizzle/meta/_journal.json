@@ -8,6 +8,41 @@
       "when": 1791281596702,
       "tag": "0000_baseline",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798649770145,
+      "tag": "0001_audit_security_company_chart",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798650038643,
+      "tag": "0002_scoped_attachments",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798734670810,
+      "tag": "0003_bulk_import_receipts",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798734969328,
+      "tag": "0004_scoped_reporting_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798736243581,
+      "tag": "0005_tenant_demo_lifecycle",
+      "breakpoints": true
     }
   ]
 }

@@ -3,12 +3,13 @@ import {
   companies, branches, currencies, users, permissions, salesmen, accounts,
   warehouses, parties, partySites, items, letterheads, documents, documentLines, vouchers, voucherLines,
   stockLedger, incentives, taxSettings, fbrSettings, cities, areas,
-  brands, categories, colors, units, sizes, designs, paymentPromises,
+  brands, categories, colors, units, sizes, designs, paymentPromises, tenantLifecycle,
 } from "@/db/schema";
 import { PAK_CITIES, PAK_AREAS } from "@/lib/pakistan-geo";
 import { hashPassword } from "@/lib/auth";
+import { tenantEnvironmentValue } from "@/lib/tenant-catalog";
 import { num } from "@/lib/utils";
-import { getTaxSettings } from "@/lib/tax";
+
 import {
   nextDocNo, nextVoucherNo, computeTotals, postStock, postFinancialVoucher,
   syncPurchaseRates, recordRateChange, accountIdByCode, audit, round2,
@@ -24,19 +25,15 @@ export function ensureSeed(): Promise<void> {
   let seeded = seededByTenant.get(tenant);
   if (!seeded) {
     seeded = (async () => {
-      await runSeed();
-      await ensureBranchSeed();
-      await ensureTaxSeed();
-      // Opt-in demo dataset for fresh tenant databases (SEED_DEMO_DATA=true).
-      // A demo failure must never block tenant login — masters are already
-      // seeded above, so log and continue.
-      if (demoDataEnabled()) {
-        try {
-          await runDemoSeed();
-        } catch (e) {
-          console.error(`[seed] demo data failed for tenant "${tenant}" (login unaffected):`, e);
-        }
+      // Existing tenants are never repaired or re-seeded on request.
+      const existing=(await db.select({id:users.id}).from(users).limit(1))[0];
+      if (!existing) {
+        // Preserve browser-only setup for explicitly opted-in test tenants.
+        // Real tenants must use the explicit provisioning command.
+        if (!demoDataEnabled()) return;
+        await provisionTenant(true);
       }
+
     })().catch((e) => {
       seededByTenant.delete(tenant);
       throw e;
@@ -124,36 +121,7 @@ export async function ensureTaxSeed(): Promise<void> {
   }
 }
 
-async function runSeed() {
-  const existing = await db.select({ id: users.id }).from(users).where(eq(users.username, "admin")).limit(1);
-  if (existing.length > 0) return;
-
-  const adminPassword = process.env.SEED_ADMIN_PASSWORD;
-  const cashierPassword = process.env.SEED_CASHIER_PASSWORD;
-  if (!adminPassword || !cashierPassword) {
-    throw new Error("SEED_ADMIN_PASSWORD and SEED_CASHIER_PASSWORD are required when seeding a new database.");
-  }
-  const initialAdminPassword = adminPassword;
-  const initialCashierPassword = cashierPassword;
-
-  const curRows = await db.insert(currencies).values([
-    { code: "PKR", name: "Pakistani Rupee", symbol: "Rs", rateToBase: "1", isBase: true },
-    { code: "USD", name: "US Dollar", symbol: "$", rateToBase: "278.5", isBase: false },
-    { code: "CNY", name: "Chinese Yuan", symbol: "¥", rateToBase: "38.4", isBase: false },
-  ]).returning();
-  const pkr = curRows.find((c) => c.code === "PKR")!;
-
-  const comp = (await db.insert(companies).values({
-    name: "Awami ERP", address: "Main G.T. Road, Gujranwala, Pakistan",
-    phone: "055-1234567", email: "info@alnoorsanitry.pk", ntn: "1234567-8",
-    strn: "3277876123456", baseCurrencyId: pkr.id, isDefault: true,
-  }).returning())[0];
-  const ho = (await db.insert(branches).values({
-    companyId: comp.id, code: "HO", name: "Head Office", address: comp.address,
-    phone: comp.phone, isHeadOffice: true, active: true,
-  }).returning())[0];
-
-  const coa: Array<{ code: string; name: string; type: string; openingDebit?: string; openingCredit?: string; isSystem?: boolean }> = [
+const coa: Array<{ code: string; name: string; type: string; openingDebit?: string; openingCredit?: string; isSystem?: boolean }> = [
     { code: "1001", name: "Cash in Hand", type: "Asset", openingDebit: "500000", isSystem: true },
     { code: "1002", name: "Bank - Meezan A/C", type: "Asset", openingDebit: "1500000", isSystem: true },
     { code: "1100", name: "Accounts Receivable", type: "Asset", isSystem: true },
@@ -180,14 +148,50 @@ async function runSeed() {
     { code: "5500", name: "Commission Expense", type: "Expense" },
     { code: "5600", name: "General Expense", type: "Expense" },
   ];
-  for (const a of coa) await db.insert(accounts).values({ ...a, companyId: comp.id, branchId: ho.id });
 
-  const whRows = await db.insert(warehouses).values([
+export async function provisionCompanyChart(tx:DbExecutor,companyId:number,branchId:number) {
+  for(const a of coa) await tx.insert(accounts).values({...a,openingDebit:"0",openingCredit:"0",companyId,branchId}).onConflictDoNothing();
+}
+
+async function runSeed(tx: DbExecutor, demo: boolean) {
+  const existing = await tx.select({ id: users.id }).from(users).where(eq(users.username, "admin")).limit(1);
+  if (existing.length > 0) return;
+
+  const slug=getCurrentTenantSlug();
+  const adminPassword=tenantEnvironmentValue(slug,"SEED_ADMIN_PASSWORD") ?? (demo && slug==="default" ? process.env.SEED_ADMIN_PASSWORD : undefined);
+  const cashierPassword=tenantEnvironmentValue(slug,"SEED_CASHIER_PASSWORD") ?? (demo && slug==="default" ? process.env.SEED_CASHIER_PASSWORD : undefined);
+  if (!adminPassword || !cashierPassword || adminPassword.length<12 || cashierPassword.length<12 || adminPassword===cashierPassword) {
+    throw new Error("Set distinct tenant-specific seed passwords of at least 12 characters.");
+  }
+  const initialAdminPassword = adminPassword;
+  const initialCashierPassword = cashierPassword;
+
+  const curRows = await tx.insert(currencies).values([
+    { code: "PKR", name: "Pakistani Rupee", symbol: "Rs", rateToBase: "1", isBase: true },
+    { code: "USD", name: "US Dollar", symbol: "$", rateToBase: "278.5", isBase: false },
+    { code: "CNY", name: "Chinese Yuan", symbol: "¥", rateToBase: "38.4", isBase: false },
+  ]).returning();
+  const pkr = curRows.find((c) => c.code === "PKR")!;
+
+  const comp = (await tx.insert(companies).values({
+    name: tenantEnvironmentValue(getCurrentTenantSlug(),"NAME") || (demo ? "Awami ERP" : "New Company"), address: demo ? "Main G.T. Road, Gujranwala, Pakistan" : null,
+    phone: demo ? "055-1234567" : null, email: demo ? "info@alnoorsanitry.pk" : null, ntn: demo ? "1234567-8" : null,
+    strn: demo ? "3277876123456" : null, baseCurrencyId: pkr.id, isDefault: true,
+  }).returning())[0];
+  const ho = (await tx.insert(branches).values({
+    companyId: comp.id, code: "HO", name: "Head Office", address: comp.address,
+    phone: comp.phone, isHeadOffice: true, active: true,
+  }).returning())[0];
+
+  for (const a of coa) await tx.insert(accounts).values({ ...a, openingDebit:demo ? (a.openingDebit ?? "0") : "0", openingCredit:demo ? (a.openingCredit ?? "0") : "0", companyId: comp.id, branchId: ho.id });
+
+  if (demo) {
+  const whRows = await tx.insert(warehouses).values([
     { companyId: comp.id, branchId: ho.id, code: "WH-01", name: "Main Godown - Gujranwala", address: "G.T. Road Godown #4" },
     { companyId: comp.id, branchId: ho.id, code: "WH-02", name: "Showroom Stock", address: "Main Showroom Basement" },
   ]).returning();
   const mainWh = whRows[0];
-  const smRows = await db.insert(salesmen).values([
+  const smRows = await tx.insert(salesmen).values([
     { companyId: comp.id, branchId: ho.id, name: "Rashid Mehmood", phone: "0301-1112233", area: "Gujranwala City", commissionRate: "2.5" },
     { companyId: comp.id, branchId: ho.id, name: "Imran Khan", phone: "0302-4455667", area: "Sialkot / Daska", commissionRate: "3" },
     { companyId: comp.id, branchId: ho.id, name: "Bilal Ahmed", phone: "0303-7788990", area: "Lahore", commissionRate: "2" },
@@ -203,15 +207,15 @@ async function runSeed() {
   ];
   const custRows = [];
   for (const c of custData) {
-    const r = await db.insert(parties).values({
+    const r = await tx.insert(parties).values({
       type: "customer", name: c.name, city: c.city, area: c.area, phone: c.phone, mobile: c.mobile,
       openingBalance: c.openingBalance, creditLimit: c.creditLimit, salesmanId: c.salesmanId,
-      companyId: comp.id, cnic: c.cnic || null, ntn: c.ntn || null, strn: c.strn || null,
+      companyId: comp.id, branchId:ho.id, cnic: c.cnic || null, ntn: c.ntn || null, strn: c.strn || null,
       filerStatus: c.filerStatus, salesTaxRegistered: c.salesTaxRegistered, province: c.province,
     }).returning();
     custRows.push(r[0]);
   }
-  await db.insert(partySites).values([
+  await tx.insert(partySites).values([
     { partyId: custRows[3].id, siteName: "Citi Housing Site A", address: "Plot 44, Block C", contactPerson: "Ch. Aslam", contactNumber: "0300-9990001", creditLimit: "800000" },
     { partyId: custRows[3].id, siteName: "DHA Site B", address: "Plot 12, DHA", contactPerson: "Engr. Tariq", contactNumber: "0300-9990002", creditLimit: "600000" },
     { partyId: custRows[0].id, siteName: "Shop Godown", address: "Model Town Godown", contactPerson: "Haji Sahab", contactNumber: "0300-1111111", creditLimit: "200000" },
@@ -223,7 +227,7 @@ async function runSeed() {
     { name: "Lahore Brass Works", city: "Lahore", area: "Badami Bagh", phone: "042-6666666", openingBalance: "95000", creditLimit: "800000", ntn: "6789012-5", filerStatus: "filer", salesTaxRegistered: true },
     { name: "Steelline Accessories", city: "Karachi", area: "Korangi", phone: "021-7777777", openingBalance: "45000", creditLimit: "400000", ntn: "7890123-6", filerStatus: "late_filer", salesTaxRegistered: false },
   ];
-  for (const v of vendData) await db.insert(parties).values({ type: "vendor", name: v.name, city: v.city, area: v.area, phone: v.phone, openingBalance: v.openingBalance, creditLimit: v.creditLimit, companyId: comp.id, ntn: v.ntn || null, filerStatus: v.filerStatus, salesTaxRegistered: v.salesTaxRegistered });
+  for (const v of vendData) await tx.insert(parties).values({ type: "vendor", name: v.name, city: v.city, area: v.area, phone: v.phone, openingBalance: v.openingBalance, creditLimit: v.creditLimit, companyId: comp.id, branchId:ho.id, ntn: v.ntn || null, filerStatus: v.filerStatus, salesTaxRegistered: v.salesTaxRegistered });
 
   const catalog = [
     { code: "SAN-001", barcode: "100001", name: "Commode - One Piece Deluxe", category: "Sanitary Ware", brand: "PakCeram", model: "OP-200", unit: "PCS", size: '26"x14"', color: "White", design: "Modern", origin: "Local", featured: true, costPrice: "14500", salePrice: "18500", reorderLevel: "4", openingStock: "25", hsCode: "6910.1000" },
@@ -239,19 +243,23 @@ async function runSeed() {
     { code: "ACC-002", barcode: "400002", name: "Waste Coupling + Bottle Trap Set", category: "Accessories", brand: "Steelline", model: "WT-01", unit: "SET", size: '1-1/4"', color: "Chrome", design: "Standard", origin: "Local", featured: false, costPrice: "890", salePrice: "1350", reorderLevel: "25", openingStock: "180", hsCode: "7324.9000" },
     { code: "ACC-003", barcode: "400003", name: "Imported Towel Rail + Shelf - Black", category: "Accessories", brand: "EuroBath", model: "TR-BLK", unit: "SET", size: '24"', color: "Matte Black", design: "Minimal", origin: "Imported", featured: false, costPrice: "3400", salePrice: "4950", reorderLevel: "5", openingStock: "3", hsCode: "7324.9000" },
   ];
-  for (const it of catalog) await db.insert(items).values({ ...it, companyId: comp.id, warehouseId: mainWh.id } as never);
+  for (const it of catalog) await tx.insert(items).values({ ...it, companyId: comp.id, branchId:ho.id, warehouseId: mainWh.id } as never);
 
-  const admin = (await db.insert(users).values({ username: "admin", passwordHash: hashPassword(initialAdminPassword), fullName: "Administrator", role: "admin", companyId: comp.id }).returning())[0];
-  const cashier = (await db.insert(users).values({ username: "cashier", passwordHash: hashPassword(initialCashierPassword), fullName: "Counter Cashier", role: "cashier", companyId: comp.id, branchId: ho.id }).returning())[0];
+  } else {
+    await tx.insert(warehouses).values({companyId:comp.id,branchId:ho.id,code:"WH-01",name:"Main Warehouse"});
+    await tx.insert(parties).values({type:"customer",name:"Walk-in Customer",companyId:comp.id,branchId:ho.id});
+  }
+  const admin = (await tx.insert(users).values({ username: "admin", passwordHash: hashPassword(initialAdminPassword), fullName: "Administrator", role: "admin", companyId: comp.id }).returning())[0];
+  const cashier = (await tx.insert(users).values({ username: "cashier", passwordHash: hashPassword(initialCashierPassword), fullName: "Counter Cashier", role: "cashier", companyId: comp.id, branchId: ho.id }).returning())[0];
   const menuDefaults: Record<string, { v: boolean; c: boolean; e: boolean }> = {
     dashboard: { v: true, c: false, e: false }, customers: { v: true, c: true, e: true },
     items: { v: true, c: false, e: false }, sales: { v: true, c: true, e: false },
     pos: { v: true, c: true, e: true }, stock: { v: true, c: false, e: false },
   };
-  for (const [menuKey, p] of Object.entries(menuDefaults)) await db.insert(permissions).values({ userId: cashier.id, menuKey, canView: p.v, canCreate: p.c, canEdit: p.e, canDelete: false, canPrint: true, canExport: false });
+  for (const [menuKey, p] of Object.entries(menuDefaults)) await tx.insert(permissions).values({ userId: cashier.id, menuKey, canView: p.v, canCreate: p.c, canEdit: p.e, canDelete: false, canPrint: true, canExport: false });
 
   // Preloaded Pakistan geography (cities + major areas) for party/recovery masters
-  const cityRows = await db.insert(cities).values(PAK_CITIES.map((c) => ({ name: c.name, province: c.province, companyId: comp.id, branchId: null }))).returning();
+  const cityRows = await tx.insert(cities).values(PAK_CITIES.map((c) => ({ name: c.name, province: c.province, companyId: comp.id, branchId: null }))).returning();
   const cityIdByName: Record<string, number> = {};
   for (const r of cityRows) cityIdByName[r.name] = r.id;
   const areaVals: Array<{ cityId: number; name: string; companyId: number; branchId: null }> = [];
@@ -260,11 +268,11 @@ async function runSeed() {
     if (!cid) continue;
     for (const n of names) areaVals.push({ cityId: cid, name: n, companyId: comp.id, branchId: null });
   }
-  if (areaVals.length) await db.insert(areas).values(areaVals);
+  if (areaVals.length) await tx.insert(areas).values(areaVals);
 
-  await db.insert(letterheads).values({
+  await tx.insert(letterheads).values({
     companyId: comp.id, branchId: ho.id, name: "Standard",
-    headerText: "AWAMI ERP\nWholesale & Retail: Sanitary Ware, Tiles, Brass Fittings & Accessories\nMain G.T. Road, Gujranwala | 055-1234567 | info@awamierp.pk\nNTN: 1234567-8 | STRN: 3277876123456",
+    headerText: demo ? "AWAMI ERP\nWholesale & Retail: Sanitary Ware, Tiles, Brass Fittings & Accessories" : comp.name,
     footerText: "Thank you for your business! | Goods once sold will not be returned without receipt within 7 days.", isDefault: true,
   });
 }
@@ -300,7 +308,9 @@ const DEMO_SALES_SIDE = ["QUOT", "SO", "SINV", "POS", "SRET"];
 const DEMO_FBR_TYPES = ["SINV", "POS", "SRET"];
 
 export function demoDataEnabled(): boolean {
-  return ["1", "true", "yes"].includes(String(process.env.SEED_DEMO_DATA ?? "").trim().toLowerCase());
+  const enabled=["1", "true", "yes"].includes(String(process.env.SEED_DEMO_DATA ?? "").trim().toLowerCase());
+  const approved=(process.env.SEED_DEMO_TENANTS ?? "").split(",").map(x=>x.trim().toLowerCase());
+  return enabled && approved.includes(getCurrentTenantSlug());
 }
 
 /** Date n days before today (negative n = future), as YYYY-MM-DD. */
@@ -338,32 +348,33 @@ type DemoVoucherSpec = {
   cheque?: { no: string; date: string; amount: number };
 };
 
-async function runDemoSeed(): Promise<void> {
-  const comps = await db.select().from(companies);
+async function runDemoSeed(tx: DbExecutor): Promise<void> {
+  const comps = await tx.select().from(companies);
   const comp = comps.find((c) => c.isDefault) ?? comps[0];
-  if (!comp) return;
+  if (!comp) throw new Error("Demo enrollment missing company");
 
   // Safety + idempotency: never inject demo transactions into a tenant
   // that already has real documents (and never re-load twice).
-  const existingDocs = await db
+  const existingDocs = await tx
     .select({ id: documents.id })
     .from(documents)
     .where(eq(documents.companyId, comp.id))
     .limit(1);
-  if (existingDocs.length) return;
+  if (existingDocs.length) throw new Error("Demo enrollment requires an empty document ledger");
 
-  const ho = (await db.select().from(branches)
+  const ho = (await tx.select().from(branches)
     .where(and(eq(branches.companyId, comp.id), eq(branches.code, "HO"))).limit(1))[0];
-  const admin = (await db.select().from(users).where(eq(users.username, "admin")).limit(1))[0];
-  const mainWh = (await db.select().from(warehouses)
+  const admin = (await tx.select().from(users).where(eq(users.username, "admin")).limit(1))[0];
+  const mainWh = (await tx.select().from(warehouses)
     .where(and(eq(warehouses.companyId, comp.id), eq(warehouses.code, "WH-01"))).limit(1))[0];
-  if (!ho || !admin || !mainWh) return;
+  if (!ho || !admin || !mainWh) throw new Error("Demo enrollment is missing its required setup");
 
   // Tax configuration is read once (outside the transaction) exactly like
   // the documents API does, so demo totals match live posting rules.
-  const tax = await getTaxSettings();
+  const tax = (await tx.select().from(taxSettings).limit(1))[0];
+  if (!tax) throw new Error("Missing tax defaults during demo provisioning");
 
-  await db.transaction(async (tx) => {
+  {
     const pkr = (await tx.select().from(currencies).where(eq(currencies.code, "PKR")).limit(1))[0]
       ?? (await tx.select().from(currencies).limit(1))[0];
     const currencyId = pkr?.id ?? null;
@@ -566,7 +577,7 @@ async function runDemoSeed(): Promise<void> {
       }).returning();
       const voucher = vRows[0];
       for (const l of spec.lines) {
-        const accountId = await accountIdByCode(l.accountCode, tx);
+        const accountId = await accountIdByCode(l.accountCode, tx, comp.id);
         if (!accountId) throw new Error(`Demo voucher ${voucherNo}: missing system account ${l.accountCode}`);
         await tx.insert(voucherLines).values({
           voucherId: voucher.id, accountId,
@@ -790,7 +801,29 @@ async function runDemoSeed(): Promise<void> {
     if (unbalanced.length) {
       throw new Error("Demo seed produced an unbalanced voucher — rolling back demo data.");
     }
-  });
+  }
 
-  console.info(`[seed] demo data loaded for tenant "${getCurrentTenantSlug()}" (company "${comp.name}").`);
+  console.info("[seed] demo data loaded");
+}
+
+/** Explicit enrollment. A populated tenant will never be seeded again. */
+export async function provisionTenant(demo=false, executor:DbExecutor=db) {
+  if (demo && !demoDataEnabled()) throw new Error("Demo must be explicitly enabled for this tenant");
+  const created=await executor.transaction(async tx=>{
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('erp-tenant-provision'))`);
+    const lifecycle=(await tx.select().from(tenantLifecycle).limit(1))[0];
+    if(lifecycle)return false;
+    const present=(await tx.select({id:users.id}).from(users).limit(1))[0];
+    if (present) return false;
+    const existingData=await tx.execute(sql`SELECT EXISTS(SELECT 1 FROM companies) OR EXISTS(SELECT 1 FROM documents) OR EXISTS(SELECT 1 FROM vouchers) OR EXISTS(SELECT 1 FROM items) OR EXISTS(SELECT 1 FROM parties) OR EXISTS(SELECT 1 FROM accounts) OR EXISTS(SELECT 1 FROM stock_ledger) AS populated`);
+    if((existingData.rows[0] as {populated:boolean})?.populated)throw new Error("Partially initialized database. Restore/test a clean copy; do not overwrite existing records.");
+    await runSeed(tx,demo);
+    await tx.insert(taxSettings).values({});
+    const c=(await tx.select().from(companies).where(eq(companies.isDefault,true)).limit(1))[0];
+    if (c) await tx.insert(fbrSettings).values({companyId:c.id,businessName:c.name,ntn:c.ntn,strn:c.strn,address:c.address,environment:"sandbox",autoSync:false,isActive:demo});
+    if(demo)await runDemoSeed(tx);
+    await tx.insert(tenantLifecycle).values({id:1,tenantSlug:getCurrentTenantSlug(),mode:demo?"demo":"live"});
+    return true;
+  });
+  return created;
 }

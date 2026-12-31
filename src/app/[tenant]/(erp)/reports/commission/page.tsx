@@ -1,4 +1,5 @@
 "use client";
+import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useState, useMemo } from "react";
 import { api, useApi, PageHead, Table, money, Btn, inputCls, LetterheadPrintWrapper, Badge, withTenantFileName } from "@/components/erp";
 
@@ -37,14 +38,7 @@ export default function CommissionPage() {
       </body>
       </html>
     `;
-    const blob = new Blob([html], { type: "application/vnd.ms-excel" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = withTenantFileName(`${type === "summary" ? "commission_summary" : `commission_ledger_${ledgerData?.salesman?.name ?? "salesman"}`}_${new Date().toISOString().slice(0,10)}.xls`);
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    void exportHtmlXlsx(html, withTenantFileName(`${type === "summary" ? "commission_summary" : `commission_ledger_${ledgerData?.salesman?.name ?? "salesman"}`}_${new Date().toISOString().slice(0,10)}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
 
   return (

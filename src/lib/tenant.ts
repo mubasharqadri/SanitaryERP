@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
-import { enterTenantContext } from "@/db";
+import { enterTenantContext, runTenantContext } from "@/db";
 import { isCatalogSlug, normalizeSlug } from "@/lib/tenant-catalog";
+import { isPublicApi, mutationOriginAllowed } from "@/lib/request-security";
+import { guardDemoMutation, DemoResetError } from "@/lib/demo-lifecycle";
 import { decodeSession, getSessionCookieValues, getSessionUser, type SessionUser } from "@/lib/auth";
 
 /*
@@ -53,4 +55,24 @@ export async function requireUserFromTokenTenant(): Promise<SessionUser | null> 
     if (user) return user;
   }
   return null;
+}
+
+/** Preserve the tenant context for the entire route promise, not only one call. */
+export function tenantRoute<P extends {tenant:string}>(handler: (req:Request, ctx:{params:Promise<P>})=>Promise<Response>, options?:{lifecycleExclusive?:boolean}) {
+  return async (req:Request, ctx:{params:Promise<P>}) => {
+    const slug=normalizeSlug((await ctx.params).tenant);
+    if (!isCatalogSlug(slug)) return NextResponse.json({error:"Unknown tenant"},{status:404});
+    if (!mutationOriginAllowed(req)) return NextResponse.json({error:"Cross-origin write requests are not allowed."},{status:403,headers:{"Cache-Control":"private, no-store"}});
+    try {
+      const response = await runTenantContext(slug,()=> !options?.lifecycleExclusive && !["GET","HEAD","OPTIONS"].includes(req.method) ? guardDemoMutation(slug,()=>handler(req,ctx)) : handler(req,ctx));
+      if (!isPublicApi(req)) response.headers.set("Cache-Control","private, no-store");
+      return response;
+    } catch(e) {
+      if(e instanceof DemoResetError)return NextResponse.json({error:e.message},{status:e.status,headers:{"Cache-Control":"private, no-store"}});
+      // PostgreSQL/driver exception strings can contain full SQL, values and credentials.
+      // Do not disclose them to clients or shared deployment logs.
+      console.error("Tenant API request failed", { method:req.method });
+      return NextResponse.json({error:"Server could not complete the request. Try again or contact the administrator."},{status:500,headers:{"Cache-Control":"private, no-store"}});
+    }
+  };
 }

@@ -1,3 +1,4 @@
+import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { items, stockLedger, documents, companies } from "@/db/schema";
@@ -13,7 +14,7 @@ const EMPTY_STATS = { products: 0, totalStock: 0, soldToday: 0, sold30: 0, invoi
 
 export const dynamic = "force-dynamic";
 
-export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const gate = enterTenant(tenant);
   if (gate) return gate;
@@ -88,3 +89,5 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tenant: string
     catalog,
   });
 }
+
+export const GET = tenantRoute(handleGET);

@@ -1,8 +1,8 @@
-import { createHmac, scryptSync, randomBytes, timingSafeEqual } from "crypto";
+import { createHmac, scrypt, scryptSync, randomBytes, timingSafeEqual } from "crypto";
 import { cookies, headers } from "next/headers";
-import { db, getCurrentTenantSlug } from "@/db";
-import { users, permissions } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { db, getCurrentTenantSlug, type DbExecutor } from "@/db";
+import { users, permissions, branches, companies, authSessions } from "@/db/schema";
+import { eq, and, gt, lt } from "drizzle-orm";
 
 const COOKIE = "erp_session";
 const SESSION_MAX_AGE = 86400;
@@ -42,6 +42,10 @@ export type SessionUser = {
   allBranches?: boolean;
 };
 
+/** New and reset passwords only; existing hashes remain compatible. */
+export function newPasswordIsValid(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 12 && Buffer.byteLength(value, "utf8") <= 1024 && /\S/.test(value);
+}
 export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex");
   const hash = scryptSync(password, salt, 64).toString("hex");
@@ -62,32 +66,61 @@ export function verifyPassword(password: string, stored: string): boolean {
   }
 }
 
-const DUMMY_PASSWORD_HASH = hashPassword("not-a-valid-login-password");
+// A dummy comparison uses the same legacy scrypt parameters as real passwords.
+const DUMMY_PASSWORD_HASH = "8ec3a259ab3ad711dc464cf3456f7d55:" + "00".repeat(64);
 
 /** Always perform a password hash comparison, including for unknown or inactive users. */
-export function verifyLoginPassword(password: string, stored?: string): boolean {
-  return verifyPassword(password, stored ?? DUMMY_PASSWORD_HASH);
+export async function verifyLoginPassword(password: string, stored?: string): Promise<boolean> {
+  const candidate = stored ?? DUMMY_PASSWORD_HASH;
+  if (Buffer.byteLength(password, "utf8") > 1024) return false;
+  const validShape = /^[a-f0-9]{32}:[a-f0-9]{128}$/i.test(candidate);
+  const [salt, hash] = (validShape ? candidate : DUMMY_PASSWORD_HASH).split(":");
+  try {
+    const derived = await new Promise<Buffer>((resolve,reject) => scrypt(password,salt,64,(err,key)=>err?reject(err):resolve(key)));
+    return validShape && stored !== undefined && timingSafeEqual(derived,Buffer.from(hash,"hex"));
+  } catch { return false; }
 }
 
 function sign(payload: string): string {
   return createHmac("sha256", requiredSessionSecret()).update(payload).digest("hex");
 }
 
-export function encodeSession(u: SessionUser): string {
+type SessionToken = SessionUser & { sid: string; exp: number; stamp: string };
+function fingerprint(hash: string, role: string, updatedAt: Date) {
+  return sign(JSON.stringify([hash, role, updatedAt.toISOString()]));
+}
+export async function issueSession(u: SessionUser, passwordHash: string, updatedAt: Date): Promise<string> {
+  const sid = randomBytes(32).toString("hex");
+  const exp = Math.floor(Date.now()/1000) + SESSION_MAX_AGE;
+  await db.delete(authSessions).where(lt(authSessions.expiresAt, new Date()));
+  await db.insert(authSessions).values({id:sid, userId:u.id, expiresAt:new Date(exp*1000)});
+  // Never include potentially large avatars in the cookie. Database lookups
+  // supply current profile details after authentication.
+  const { picture: _picture, ...claims } = u;
+  void _picture;
+  return encodeSession({...claims,sid,exp,stamp:fingerprint(passwordHash,u.role,updatedAt)});
+}
+export function encodeSession(u: SessionToken): string {
   const payload = Buffer.from(JSON.stringify(u)).toString("base64url");
   return `${payload}.${sign(payload)}`;
 }
 
-export function decodeSession(token: string | undefined | null): SessionUser | null {
+export function decodeSession(token: string | undefined | null): SessionToken | null {
   if (!token) return null;
-  const [payload, sig] = token.split(".");
-  if (!payload || !sig) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2 || token.length > 8192) return null;
+  const [payload, sig] = parts;
+  if (!payload || !/^[a-f0-9]{64}$/.test(sig)) return null;
   try {
     const expected = sign(payload);
     const a = Buffer.from(sig, "utf8");
     const b = Buffer.from(expected, "utf8");
     if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-    return JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as SessionToken;
+    if (!decoded || !Number.isInteger(decoded.id) || typeof decoded.tenant !== "string" ||
+        typeof decoded.sid !== "string" || !/^[a-f0-9]{64}$/.test(decoded.sid) ||
+        !Number.isInteger(decoded.exp) || decoded.exp <= Math.floor(Date.now()/1000) || typeof decoded.stamp !== "string") return null;
+    return decoded;
   } catch {
     return null;
   }
@@ -137,11 +170,24 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   for (const value of await getSessionCookieValues()) {
     const decoded = decodeSession(value);
     if (!decoded || decoded.tenant !== currentTenant) continue;
-    const rows = await db.select({ active: users.active, role: users.role }).from(users)
-      .where(and(eq(users.id, decoded.id), eq(users.active, true))).limit(1);
-    if (rows[0]) return { ...decoded, role: rows[0].role };
+    const row = (await db.select({id:users.id, username:users.username, fullName:users.fullName, picture:users.picture, role:users.role, passwordHash:users.passwordHash, companyId:users.companyId, branchId:users.branchId, updatedAt:users.updatedAt}).from(users)
+      .innerJoin(authSessions,and(eq(authSessions.userId,users.id),eq(authSessions.id,decoded.sid),gt(authSessions.expiresAt,new Date())))
+      .where(and(eq(users.id, decoded.id), eq(users.active, true))).limit(1))[0];
+    if (!row || fingerprint(row.passwordHash,row.role,row.updatedAt) !== decoded.stamp || !decoded.companyId) continue;
+    if (row.role !== "admin" && (row.companyId !== decoded.companyId || row.branchId == null || row.branchId !== decoded.branchId)) continue;
+    if (!(await db.select({id:companies.id}).from(companies).where(eq(companies.id,decoded.companyId)).limit(1))[0]) continue;
+    if (decoded.branchId != null && !(await db.select({id: branches.id}).from(branches).where(and(eq(branches.id, decoded.branchId),eq(branches.companyId,decoded.companyId),eq(branches.active,true))).limit(1))[0]) continue;
+    return {tenant:decoded.tenant,id:row.id,username:row.username,fullName:row.fullName,picture:row.picture,role:row.role,companyId:decoded.companyId,branchId:decoded.branchId,companyName:decoded.companyName,branchName:decoded.branchName,allBranches:row.role==="admin"&&decoded.branchId==null};
   }
   return null;
+}
+
+export async function revokeCurrentSession(): Promise<void> {
+  const tenant=getCurrentTenantSlug();
+  for (const raw of await getSessionCookieValues()) {
+    const token=decodeSession(raw);
+    if(token?.tenant===tenant) await db.delete(authSessions).where(and(eq(authSessions.id,token.sid),eq(authSessions.userId,token.id)));
+  }
 }
 
 export async function requireSessionUser(): Promise<SessionUser> {
@@ -205,6 +251,9 @@ export const MENU_KEYS = [
   "integrity",
   "backup",
   "audit_log",
+  "stock_adjustments", "customer_receipts", "vendor_payments", "recovery",
+  "party_ledger", "general_ledger", "cash_flow", "funds_flow", "account_notes",
+  "order_fulfilment", "commission", "payment_promises", "cities", "branches", "attachments",
 ] as const;
 
 export async function getUserPermissions(userId: number) {
@@ -218,9 +267,9 @@ export async function getUserPermissions(userId: number) {
   return map;
 }
 
-export async function can(user: SessionUser, menuKey: string, action: "view" | "create" | "edit" | "del" = "view"): Promise<boolean> {
+export async function can(user: SessionUser, menuKey: string, action: "view" | "create" | "edit" | "del" = "view", executor:DbExecutor=db): Promise<boolean> {
   if (user.role === "admin") return true;
-  const rows = await db
+  const rows = await executor
     .select()
     .from(permissions)
     .where(and(eq(permissions.userId, user.id), eq(permissions.menuKey, menuKey)));

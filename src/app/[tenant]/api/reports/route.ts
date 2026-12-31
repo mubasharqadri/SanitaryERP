@@ -1,15 +1,17 @@
+import { tenantRoute } from "@/lib/tenant";
+import { permitted, forbidden, REPORT_PERMISSIONS } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { documents, documentLines, parties, items, stockLedger, vouchers, voucherLines, salesmen, accounts, warehouses } from "@/db/schema";
 import { eq, sql, and, gte, lte, inArray, desc } from "drizzle-orm";
-import {  } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
-import { stockMap } from "@/app/[tenant]/api/items/route";
 import { finBucket, isDepreciationAccount, stmtAmount, type FinAccount, type FinBucket } from "@/lib/financials";
 import { countsTowardSettlement, settlementEffect, settlementAmount, voucherFlow } from "@/lib/posting";
 import { scopedWhere, type ScopedUser } from "@/lib/scope";
+import { emptyPartyBalance, loadPartyBalanceMap, settlementEligibleSql, settlementFlowSql } from "@/lib/party-balance-query";
+import { createFifoConsumer } from "@/lib/fifo-allocation";
 
 export const dynamic = "force-dynamic";
 
@@ -42,7 +44,7 @@ function finMoney(n: number) {
   return Math.round(n * 100) / 100 === 0 ? "—" : (Math.round(n * 100) / 100).toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
-export async function GET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
+async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
   const auth = await requireTenantUser(tenant);
   if ("response" in auth) return auth.response;
@@ -50,6 +52,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   await ensureSeed();
   const url = new URL(req.url);
   const type = url.searchParams.get("type") ?? "sales";
+  if (!(await permitted(user, Object.hasOwn(REPORT_PERMISSIONS, type) ? REPORT_PERMISSIONS[type] : undefined))) return forbidden();
   const from = url.searchParams.get("from") ?? "2000-01-01";
   const to = url.searchParams.get("to") ?? todayISO();
   const su = user as ScopedUser;
@@ -66,7 +69,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
      Accounts — all built on one exhaustive account classification. ---------- */
   if (type === "cashFlow" || type === "fundsFlow" || type === "accountNotes") {
     const r2 = (n: number) => Math.round(n * 100) / 100;
-    const mode = url.searchParams.get("mode") ?? "branch";
+    const mode = user.role === "admin" ? (url.searchParams.get("mode") ?? "branch") : "branch";
     const accs = await loadFinAccounts(su, from, to, mode);
     const buckets = new Map<FinBucket, FinAccount[]>();
     for (const a of accs) {
@@ -223,24 +226,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
     const invById = new Map<number, Inv>();
     const vchAlloc = new Map<number, Array<{ docId: number; docNo: string; docType: string; date: string; amount: number }>>();
     const r2 = (n: number) => Math.round(n * 100) / 100;
-    const consume = (amount: number, alloc: (inv: Inv, amt: number) => void) => {
-      let left = r2(amount);
-      for (const inv of invoices) {
-        if (left <= 0) break;
-        if (inv.remaining <= 0) break;
-        const take = r2(Math.min(left, inv.remaining));
-        if (take <= 0) continue;
-        inv.remaining = r2(inv.remaining - take);
-        left = r2(left - take);
-        alloc(inv, take);
-      }
-      return left; // unallocated advance (negative balance) stays unassigned
-    };
-    type Ev = { date: string; seq: number; kind: "invoice" | "return" | "voucher"; doc?: (typeof allDocs)[number]; vch?: (typeof allVch)[number] };
+    const consume = createFifoConsumer(invoices);
+    type Ev = { date: string; seq: number; source: number; kind: "invoice" | "return" | "voucher"; doc?: (typeof allDocs)[number]; vch?: (typeof allVch)[number] };
     const events: Ev[] = [];
-    for (const d of allDocs) events.push({ date: String(d.date).slice(0, 10), seq: d.id, kind: invTypes.includes(d.docType) ? "invoice" : "return", doc: d });
-    for (const v of allVch) { if (voucherFlow(v)) events.push({ date: String(v.date).slice(0, 10), seq: 1000000 + v.id, kind: "voucher", vch: v }); }
-    events.sort((a, b2) => a.date.localeCompare(b2.date) || a.seq - b2.seq);
+    for (const d of allDocs) events.push({ date: String(d.date).slice(0, 10), seq: d.id, source:0, kind: invTypes.includes(d.docType) ? "invoice" : "return", doc: d });
+    for (const v of allVch) { if (voucherFlow(v)) events.push({ date: String(v.date).slice(0, 10), seq: v.id, source:1, kind: "voucher", vch: v }); }
+    events.sort((a, b2) => a.date.localeCompare(b2.date) || a.source-b2.source || a.seq - b2.seq);
     for (const ev of events) {
       if (ev.kind === "invoice" && ev.doc) {
         const inv: Inv = {
@@ -279,7 +270,9 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
     const inVch = allVch.filter((v) => String(v.date).slice(0, 10) >= from && voucherFlow(v));
     const docLinesMap = new Map<number, Array<{ description: string | null; qty: string; unit: string | null; rate: string; discountPct: string; amount: string }>>();
     if (inDocs.length) {
-      const dl = await db.select().from(documentLines).where(inArray(documentLines.documentId, inDocs.map((d) => d.id)));
+      const dl = await db.select({ documentId: documentLines.documentId, description: documentLines.description, qty: documentLines.qty, unit: documentLines.unit, rate: documentLines.rate, discountPct: documentLines.discountPct, amount: documentLines.amount })
+        .from(documentLines).innerJoin(documents,eq(documentLines.documentId,documents.id))
+        .where(and(docScope,eq(documents.partyId,partyId),inArray(documents.docType,[...invTypes,...retTypes]),gte(documents.date,from),lte(documents.date,to),sql`${documents.status} != 'Cancelled'`)).orderBy(documentLines.id);
       for (const l of dl) {
         const arr = docLinesMap.get(l.documentId) ?? [];
         arr.push({ description: l.description, qty: String(l.qty), unit: l.unit, rate: String(l.rate), discountPct: String(l.discountPct ?? 0), amount: String(l.amount) });
@@ -290,7 +283,9 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
     if (inVch.length) {
       const accts = await db.select({ id: accounts.id, code: accounts.code, title: accounts.name }).from(accounts).where(accountScope);
       const amap = new Map(accts.map((a) => [a.id, a]));
-      const vl = await db.select().from(voucherLines).where(inArray(voucherLines.voucherId, inVch.map((v) => v.id)));
+      const vl = await db.select({ voucherId:voucherLines.voucherId,accountId:voucherLines.accountId,debit:voucherLines.debit,credit:voucherLines.credit,narration:voucherLines.narration })
+        .from(voucherLines).innerJoin(vouchers,eq(voucherLines.voucherId,vouchers.id))
+        .where(and(voucherScope,eq(vouchers.partyId,partyId),gte(vouchers.date,from),lte(vouchers.date,to),sql`${vouchers.status} != 'Cancelled'`,sql`(${settlementFlowSql}) is not null`)).orderBy(voucherLines.id);
       for (const l of vl) {
         const a = l.accountId ? amap.get(l.accountId) : undefined;
         const arr = vlMap.get(l.voucherId) ?? [];
@@ -390,26 +385,28 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
     const isLoss = (m: typeof stockLedger.$inferSelect) => m.docType === "SRET" && (m.returnCondition === "damaged" || m.returnCondition === "broken");
     const effQty = (m: typeof stockLedger.$inferSelect) => (isLoss(m) ? 0 : num(m.qtyIn) - num(m.qtyOut));
     const effVal = (m: typeof stockLedger.$inferSelect) => (isLoss(m) ? 0 : r2(num(m.qtyIn) * num(m.rate) - num(m.qtyOut) * num(m.rate)));
-    const allMoves = await db.select().from(stockLedger)
-      .where(and(stockScope, eq(stockLedger.itemId, itemId), lte(stockLedger.date, to)))
-      .orderBy(stockLedger.date, stockLedger.id);
-    const moves = whFilter ? allMoves.filter((m) => m.warehouseId === whFilter) : allMoves;
+    const itemMoveScope = and(stockScope, eq(stockLedger.itemId, itemId), lte(stockLedger.date, to), whFilter ? eq(stockLedger.warehouseId,whFilter) : undefined);
+    const lossClause = sql`${stockLedger.docType}='SRET' and ${stockLedger.returnCondition} in ('damaged','broken')`;
+    const [moves,openingAgg] = await Promise.all([
+      db.select().from(stockLedger).where(and(itemMoveScope,gte(stockLedger.date,from))).orderBy(stockLedger.date,stockLedger.id),
+      db.select({ qty: sql<string>`coalesce(sum(case when ${lossClause} then 0 else ${stockLedger.qtyIn}-${stockLedger.qtyOut} end),0)`,
+        value: sql<string>`coalesce(sum(case when ${lossClause} then 0 else floor((${stockLedger.qtyIn}-${stockLedger.qtyOut})*${stockLedger.rate}*100+0.5)/100 end),0)` })
+        .from(stockLedger).where(and(itemMoveScope,sql`${stockLedger.date} < ${from}`)),
+    ]);
     // Opening (saleable) balance before `from`. With a warehouse filter, opening physical stock follows the item's default warehouse.
-    let openingQty = !whFilter || it.warehouseId === whFilter ? num(it.openingStock) : 0;
-    let openingValue = r2(openingQty * num(it.costPrice));
-    for (const m of moves) {
-      if (String(m.date).slice(0, 10) >= from) break;
-      openingQty = r2(openingQty + effQty(m));
-      openingValue = r2(openingValue + effVal(m));
-    }
-    const whRows = await db.select({ id: warehouses.id, name: warehouses.name }).from(warehouses);
+    const initialQty = !whFilter || it.warehouseId === whFilter ? num(it.openingStock) : 0;
+    const openingQty = r2(initialQty + num(openingAgg[0]?.qty));
+    const openingValue = r2(r2(initialQty * num(it.costPrice)) + num(openingAgg[0]?.value));
+    const whRows = await db.select({ id: warehouses.id, name: warehouses.name }).from(warehouses)
+      .where(scopedWhere(su, warehouses.companyId, warehouses.branchId, { branchOperational: true }));
     const whMap = new Map(whRows.map((w) => [w.id, w.name]));
-    const docIds = [...new Set(moves.map((m) => m.documentId).filter((x): x is number => !!x))];
-    const docRows = docIds.length ? await db.select({ id: documents.id, docNo: documents.docNo, partyId: documents.partyId }).from(documents).where(inArray(documents.id, docIds)) : [];
+    // Scope both joined masters and the move range; no giant array of historic
+    // document/party IDs, no metadata lookup for movements before the report.
+    const docRows = await db.selectDistinct({ id: documents.id, docNo: documents.docNo, partyName: parties.name })
+      .from(stockLedger).innerJoin(documents,and(eq(stockLedger.documentId,documents.id),docScope))
+      .leftJoin(parties,and(eq(documents.partyId,parties.id),partyScope))
+      .where(and(stockScope,eq(stockLedger.itemId,itemId),gte(stockLedger.date,from),lte(stockLedger.date,to),whFilter ? eq(stockLedger.warehouseId,whFilter) : undefined));
     const docMap = new Map(docRows.map((d) => [d.id, d]));
-    const partyIds = [...new Set(docRows.map((d) => d.partyId).filter((x): x is number => !!x))];
-    const partyRows = partyIds.length ? await db.select({ id: parties.id, name: parties.name }).from(parties).where(inArray(parties.id, partyIds)) : [];
-    const partyMap = new Map(partyRows.map((x) => [x.id, x.name]));
     let balQty = openingQty, balVal = openingValue, totIn = 0, totOut = 0;
     const rows = [];
     for (const m of moves) {
@@ -422,7 +419,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
       const doc = m.documentId ? docMap.get(m.documentId) : undefined;
       rows.push({
         id: m.id, date: dstr, docType: m.docType, docNo: doc?.docNo ?? "—", documentId: m.documentId,
-        partyName: doc?.partyId ? partyMap.get(doc.partyId) ?? "—" : "—",
+        partyName: doc?.partyName ?? "—",
         warehouse: m.warehouseId ? whMap.get(m.warehouseId) ?? "—" : "—",
         narration: m.narration, returnCondition: m.returnCondition, isLossReturn: loss,
         qtyIn: num(m.qtyIn), qtyOut: num(m.qtyOut), rate: num(m.rate),
@@ -444,41 +441,52 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
     const category = url.searchParams.get("category") ?? "";
     const statusFilter = url.searchParams.get("status") ?? "all";
     const r2 = (n: number) => Math.round(n * 100) / 100;
-    const isLoss = (m: typeof stockLedger.$inferSelect) => m.docType === "SRET" && (m.returnCondition === "damaged" || m.returnCondition === "broken");
-    const allItems = await db.select().from(items).where(itemScope).orderBy(items.name);
-    const sm = await stockMap(su);
-    const moves = await db.select().from(stockLedger).where(stockScope);
-    const whRows = await db.select({ id: warehouses.id, name: warehouses.name }).from(warehouses);
+    const whScope = scopedWhere(su, warehouses.companyId, warehouses.branchId, { branchOperational: true });
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - 30);
+    const [allItems, moves, whRows] = await Promise.all([
+      db.select().from(items).where(and(itemScope, category ? eq(items.category, category) : undefined)).orderBy(items.name, items.id),
+      db.select({
+        itemId: stockLedger.itemId, warehouseId: stockLedger.warehouseId,
+        qty: sql<string>`coalesce(sum(case when ${stockLedger.docType}='SRET' and ${stockLedger.returnCondition} in ('damaged','broken') then 0 else ${stockLedger.qtyIn}-${stockLedger.qtyOut} end),0)`,
+        sold: sql<string>`coalesce(sum(case when ${stockLedger.docType} in ('SINV','POS','SO') then ${stockLedger.qtyOut} else 0 end),0)`,
+        recent: sql<string>`coalesce(sum(case when ${stockLedger.docType} in ('SINV','POS','SO') and ${stockLedger.date} >= ${cutoff.toISOString().slice(0,10)} then ${stockLedger.qtyOut} else 0 end),0)`,
+        lastMovement: sql<string | null>`max(${stockLedger.date})::text`,
+        lastPurchase: sql<string | null>`(max(${stockLedger.date}) filter (where ${stockLedger.docType}='PINV' and ${stockLedger.qtyIn}>0))::text`,
+        lastSale: sql<string | null>`(max(${stockLedger.date}) filter (where ${stockLedger.docType} in ('SINV','POS') and ${stockLedger.qtyOut}>0))::text`,
+      }).from(stockLedger).where(stockScope).groupBy(stockLedger.itemId, stockLedger.warehouseId),
+      db.select({ id: warehouses.id, name: warehouses.name }).from(warehouses).where(whScope),
+    ]);
     const whMap = new Map(whRows.map((w) => [w.id, w.name]));
-    type Agg = { byWh: Record<number, number>; lastPurchase: string | null; lastSale: string | null; lastMovement: string | null };
+    type Agg = { byWh: Record<number, number>; sold30: number; soldTotal: number; lastPurchase: string | null; lastSale: string | null; lastMovement: string | null };
+    const emptyAgg = (): Agg => ({ byWh: {}, sold30: 0, soldTotal: 0, lastPurchase: null, lastSale: null, lastMovement: null });
     const agg = new Map<number, Agg>();
     for (const m of moves) {
       if (!m.itemId) continue;
-      const a = agg.get(m.itemId) ?? { byWh: {}, lastPurchase: null, lastSale: null, lastMovement: null };
+      const a = agg.get(m.itemId) ?? emptyAgg();
       agg.set(m.itemId, a);
-      const d = String(m.date).slice(0, 10);
-      if (!a.lastMovement || d > a.lastMovement) a.lastMovement = d;
-      if (num(m.qtyIn) > 0 && m.docType === "PINV" && (!a.lastPurchase || d > a.lastPurchase)) a.lastPurchase = d;
-      if (num(m.qtyOut) > 0 && (m.docType === "SINV" || m.docType === "POS") && (!a.lastSale || d > a.lastSale)) a.lastSale = d;
-      const eff = isLoss(m) ? 0 : num(m.qtyIn) - num(m.qtyOut);
+      if (m.lastMovement && (!a.lastMovement || m.lastMovement > a.lastMovement)) a.lastMovement = m.lastMovement;
+      if (m.lastPurchase && (!a.lastPurchase || m.lastPurchase > a.lastPurchase)) a.lastPurchase = m.lastPurchase;
+      if (m.lastSale && (!a.lastSale || m.lastSale > a.lastSale)) a.lastSale = m.lastSale;
+      a.sold30 += num(m.recent);
+      a.soldTotal += num(m.sold);
       const wh = m.warehouseId ?? 0;
-      a.byWh[wh] = r2((a.byWh[wh] ?? 0) + eff);
+      a.byWh[wh] = r2(num(m.qty));
     }
     const today = new Date(todayISO() + "T00:00:00Z").getTime();
     const rows = allItems
-      .filter((i) => !category || i.category === category)
       .map((i) => {
-        const a = agg.get(i.id) ?? { byWh: {}, lastPurchase: null, lastSale: null, lastMovement: null };
+        const a = agg.get(i.id) ?? emptyAgg();
         const byWh = { ...a.byWh };
         if (num(i.openingStock) !== 0) { const wh = i.warehouseId ?? 0; byWh[wh] = r2((byWh[wh] ?? 0) + num(i.openingStock)); }
-        const stock = whFilter ? r2(byWh[whFilter] ?? 0) : r2(sm[i.id]?.stock ?? num(i.openingStock));
+        const stock = whFilter ? r2(byWh[whFilter] ?? 0) : r2(Object.values(byWh).reduce((sum, qty) => sum + qty, 0));
         const days = a.lastMovement ? Math.floor((today - new Date(a.lastMovement + "T00:00:00Z").getTime()) / 86400000) : null;
         const status = stock <= 0 ? "Out" : stock <= num(i.reorderLevel) ? "Low" : days !== null && days > 180 ? "Dead" : "OK";
         return {
           id: i.id, code: i.code, name: i.name, nameUrdu: i.nameUrdu ?? null, category: i.category, brand: i.brand, unit: i.unit,
           stock, reorderLevel: num(i.reorderLevel), costPrice: num(i.costPrice), salePrice: num(i.salePrice),
           valuation: r2(stock * num(i.costPrice)), saleValue: r2(stock * num(i.salePrice)),
-          sold30: sm[i.id]?.sold30 ?? 0, soldTotal: sm[i.id]?.soldTotal ?? 0,
+          sold30: a.sold30, soldTotal: a.soldTotal,
           warehouses: Object.entries(byWh).filter(([, q]) => q !== 0).map(([id, q]) => ({ warehouse: id === "0" ? "Unspecified" : whMap.get(Number(id)) ?? "—", qty: q })),
           lastPurchase: a.lastPurchase, lastSale: a.lastSale, lastMovement: a.lastMovement, daysSinceMovement: days, status,
         };
@@ -501,7 +509,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   if (type === "generalLedger") {
     const accId = Number(url.searchParams.get("accountId"));
     const partyId = url.searchParams.get("partyId") ? Number(url.searchParams.get("partyId")) : null;
-    const branchParam = url.searchParams.get("branch") ?? ""; // "all" = consolidated, numeric = specific branch
+    const branchParam = user.role === "admin" ? (url.searchParams.get("branch") ?? "") : ""; // "all" = consolidated, numeric = specific branch
     const accRows = await db.select().from(accounts).where(and(eq(accounts.id, accId), accountScope)).limit(1);
     if (!accRows[0]) return NextResponse.json({ error: "Account not found" }, { status: 404 });
     const acc = accRows[0];
@@ -618,39 +626,40 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   if (type === "stock") {
     const itemId = url.searchParams.get("itemId");
     const openingCut = url.searchParams.get("openingCut"); // movements before `from`
-
-    const all = await db.select().from(items).where(itemScope).orderBy(items.category);
-    const imap: Record<number, typeof all[number]> = {};
-    for (const i of all) imap[i.id] = i;
-
-    const ledger = db.select().from(stockLedger);
-    const scoped = itemId
-      ? ledger.where(and(stockScope, eq(stockLedger.itemId, Number(itemId)), gte(stockLedger.date, from), lte(stockLedger.date, to)))
-      : ledger.where(and(stockScope, gte(stockLedger.date, from), lte(stockLedger.date, to)));
-    const periodMoves = await scoped;
-
-    const openingMoves = openingCut
-      ? await db.select().from(stockLedger).where(and(stockScope, sql`${stockLedger.date} < ${openingCut}`, itemId ? eq(stockLedger.itemId, Number(itemId)) : undefined))
-      : [];
+    const moveScope = and(stockScope, itemId ? eq(stockLedger.itemId, Number(itemId)) : undefined);
+    const [all, periodMoves, openingMoves] = await Promise.all([
+      db.select().from(items).where(and(itemScope, itemId ? eq(items.id, Number(itemId)) : undefined)).orderBy(items.category, items.id),
+      db.select({ itemId: stockLedger.itemId, docType: stockLedger.docType, returnCondition: stockLedger.returnCondition,
+        qty: sql<string>`coalesce(sum(${stockLedger.qtyIn}-${stockLedger.qtyOut}),0)` }).from(stockLedger)
+        .where(and(moveScope, gte(stockLedger.date, from), lte(stockLedger.date, to)))
+        .groupBy(stockLedger.itemId, stockLedger.docType, stockLedger.returnCondition),
+      openingCut ? db.select({ itemId: stockLedger.itemId,
+        qty: sql<string>`coalesce(sum(case when ${stockLedger.docType}='SRET' and ${stockLedger.returnCondition} in ('damaged','broken') then 0 else ${stockLedger.qtyIn}-${stockLedger.qtyOut} end),0)` }).from(stockLedger)
+        .where(and(moveScope, sql`${stockLedger.date} < ${openingCut}`)).groupBy(stockLedger.itemId) : Promise.resolve([]),
+    ]);
+    const byItem = new Map<number, typeof periodMoves>();
+    for (const m of periodMoves) if (m.itemId) {
+      const group = byItem.get(m.itemId) ?? [];
+      group.push(m);
+      byItem.set(m.itemId, group);
+    }
 
     const openingMap: Record<number, number> = {};
     for (const i of all) openingMap[i.id] = num(i.openingStock);
-    for (const m of openingMoves) if (m.itemId) openingMap[m.itemId] = (openingMap[m.itemId] ?? 0) + num(m.qtyIn) - num(m.qtyOut);
+    for (const m of openingMoves) if (m.itemId) openingMap[m.itemId] = (openingMap[m.itemId] ?? 0) + num(m.qty);
 
     const rows = all
-      .filter((i) => (itemId ? i.id === Number(itemId) : true))
       .map((i) => {
-        const mv = periodMoves.filter((m) => m.itemId === i.id);
-        const g = (fn: (m: typeof mv[number]) => boolean) => mv.filter(fn).reduce((a, m) => a + num(m.qtyIn) - num(m.qtyOut), 0);
-        const qtyOf = (types: string[]) => mv.filter((m) => types.includes(m.docType)).reduce((a, m) => a + num(m.qtyIn) - num(m.qtyOut), 0);
+        const mv = byItem.get(i.id) ?? [];
+        const qtyOf = (types: string[]) => mv.filter((m) => types.includes(m.docType)).reduce((a, m) => a + num(m.qty), 0);
         const cost = num(i.costPrice);
 
         const purchase = qtyOf(["PINV"]);
         const purchaseReturn = Math.abs(qtyOf(["PRET"]));
         const sales = Math.abs(qtyOf(["SINV", "POS"]));
-        const salesReturnNormal = mv.filter((m) => m.docType === "SRET" && m.returnCondition === "normal").reduce((a, m) => a + num(m.qtyIn) - num(m.qtyOut), 0);
-        const salesReturnDamaged = mv.filter((m) => m.docType === "SRET" && m.returnCondition === "damaged").reduce((a, m) => a + num(m.qtyIn) - num(m.qtyOut), 0);
-        const salesReturnBroken = mv.filter((m) => m.docType === "SRET" && m.returnCondition === "broken").reduce((a, m) => a + num(m.qtyIn) - num(m.qtyOut), 0);
+        const salesReturnNormal = mv.filter((m) => m.docType === "SRET" && m.returnCondition === "normal").reduce((a, m) => a + num(m.qty), 0);
+        const salesReturnDamaged = mv.filter((m) => m.docType === "SRET" && m.returnCondition === "damaged").reduce((a, m) => a + num(m.qty), 0);
+        const salesReturnBroken = mv.filter((m) => m.docType === "SRET" && m.returnCondition === "broken").reduce((a, m) => a + num(m.qty), 0);
         const adjustment = qtyOf(["ADJ"]);
 
         const opening = Math.round((openingMap[i.id] ?? 0) * 100) / 100;
@@ -713,46 +722,54 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   }
 
   if (type === "aging") {
-    const allP = await db.select().from(parties).where(and(partyScope, eq(parties.type, "customer")));
-    const docs = await db.select().from(documents).where(and(docScope, sql`${documents.status} != 'Cancelled'`));
-    const vchs = await db.select().from(vouchers).where(and(voucherScope, sql`${vouchers.status} != 'Cancelled'`));
-    const today = new Date(todayISO());
+    const customers = and(partyScope, eq(parties.type, "customer"));
+    const sales = and(docScope, customers, inArray(documents.docType,["SINV","POS"]), sql`${documents.status} != 'Cancelled'`);
+    const age = sql`cast(${todayISO()} as date) - ${documents.date}`;
+    const [allP, balances, ageBuckets, lastInvoices, lastReceipts] = await Promise.all([
+      db.select({ id: parties.id, name: parties.name, city: parties.city, phone: parties.phone, creditLimit: parties.creditLimit, openingBalance: parties.openingBalance }).from(parties).where(customers),
+      loadPartyBalanceMap(db,docScope,voucherScope,customers),
+      db.select({ id: parties.id,
+        b0: sql<string>`coalesce(sum(${documents.grandTotal}) filter (where ${age} <= 30),0)`,
+        b1: sql<string>`coalesce(sum(${documents.grandTotal}) filter (where ${age} > 30 and ${age} <= 60),0)`,
+        b2: sql<string>`coalesce(sum(${documents.grandTotal}) filter (where ${age} > 60 and ${age} <= 90),0)`,
+        b3: sql<string>`coalesce(sum(${documents.grandTotal}) filter (where ${age} > 90),0)`,
+      }).from(documents).innerJoin(parties,eq(documents.partyId,parties.id)).where(sales).groupBy(parties.id),
+      db.selectDistinctOn([parties.id], { id:parties.id, date: documents.date, amount: documents.grandTotal })
+        .from(documents).innerJoin(parties,eq(documents.partyId,parties.id)).where(sales).orderBy(parties.id,desc(documents.date),documents.id),
+      db.selectDistinctOn([parties.id], { id: parties.id, date: vouchers.date, amount: vouchers.totalCredit })
+        .from(vouchers).innerJoin(parties,eq(vouchers.partyId,parties.id))
+        .where(and(voucherScope,customers,settlementEligibleSql,sql`(${settlementFlowSql})='in'`)).orderBy(parties.id,desc(vouchers.date),vouchers.id),
+    ]);
+    const bucketMap = new Map(ageBuckets.map(b => [b.id,b]));
+    const invoiceMap = new Map(lastInvoices.map(d => [d.id,d]));
+    const receiptMap = new Map(lastReceipts.map(v => [v.id,v]));
     const rows = [];
     for (const p of allP) {
-      const buckets = { b0: 0, b1: 0, b2: 0, b3: 0 };
-      let lastDate = "", lastAmt = 0, invoiced = num(p.openingBalance), settled = 0;
-      let lastPayDate = "", lastPayAmt = 0;
-      for (const d of docs.filter((x) => x.partyId === p.id && (x.docType === "SINV" || x.docType === "POS"))) {
-        const age = Math.floor((today.getTime() - new Date(String(d.date)).getTime()) / 86400000);
-        const amt = num(d.grandTotal);
-        invoiced += amt;
-        if (age <= 30) buckets.b0 += amt; else if (age <= 60) buckets.b1 += amt; else if (age <= 90) buckets.b2 += amt; else buckets.b3 += amt;
-        if (!lastDate || String(d.date) > lastDate) { lastDate = String(d.date); lastAmt = amt; }
-      }
-      for (const d of docs.filter((x) => x.partyId === p.id && x.docType === "SRET")) invoiced -= num(d.grandTotal);
-      for (const v of vchs.filter((x) => x.partyId === p.id)) {
-        settled += settlementEffect(v, "customer") * settlementAmount(v);
-        if (countsTowardSettlement(v) && voucherFlow(v) === "in" && (!lastPayDate || String(v.date) > lastPayDate)) { lastPayDate = String(v.date); lastPayAmt = settlementAmount(v); }
-      }
-      const outstanding = invoiced - settled;
+      const b = bucketMap.get(p.id), inv = invoiceMap.get(p.id), receipt = receiptMap.get(p.id);
+      const buckets = { b0: num(b?.b0), b1: num(b?.b1), b2: num(b?.b2), b3: num(b?.b3) };
+      const balance = balances.get(p.id) ?? emptyPartyBalance();
+      const invoiced = num(p.openingBalance) + balance.invoiced - balance.returned;
+      const outstanding = num(p.openingBalance) + balance.balance;
       if (Math.abs(outstanding) < 0.5 && invoiced < 0.5) continue;
-      rows.push({ id: p.id, name: p.name, city: p.city, phone: p.phone, creditLimit: num(p.creditLimit), ...buckets, outstanding: Math.round(outstanding * 100) / 100, lastDate, lastAmt, lastPayDate, lastPayAmt });
+      rows.push({ id: p.id, name: p.name, city: p.city, phone: p.phone, creditLimit: num(p.creditLimit), ...buckets, outstanding: Math.round(outstanding * 100) / 100, lastDate: inv?.date ?? "", lastAmt: num(inv?.amount), lastPayDate: receipt?.date ?? "", lastPayAmt: num(receipt?.amount) });
     }
     rows.sort((a, b) => b.outstanding - a.outstanding);
     return NextResponse.json({ rows });
   }
 
   if (type === "daily") {
-    const docs = await db.select().from(documents).where(and(docScope, sql`${documents.docType} in ('SINV','POS') and ${documents.date} >= ${from} and ${documents.date} <= ${to} and ${documents.status} != 'Cancelled'`)).orderBy(documents.date);
+    const mode = sql<string>`lower(coalesce(${documents.paymentMode}, 'credit'))`;
+    const docs = await db.select({ date: documents.date, mode, total: sql<string>`coalesce(sum(${documents.grandTotal}),0)`, invoices: sql<number>`count(*)` })
+      .from(documents).where(and(docScope, sql`${documents.docType} in ('SINV','POS') and ${documents.date} >= ${from} and ${documents.date} <= ${to} and ${documents.status} != 'Cancelled'`))
+      .groupBy(documents.date, mode).orderBy(documents.date);
     const byDate: Record<string, { sales: number; invoices: number; cash: number; bank: number; card: number; online: number; credit: number; cheque: number }> = {};
     for (const d of docs) {
       const k = String(d.date).slice(0, 10);
       byDate[k] ??= { sales: 0, invoices: 0, cash: 0, bank: 0, card: 0, online: 0, credit: 0, cheque: 0 };
-      byDate[k].sales += num(d.grandTotal);
-      byDate[k].invoices += 1;
-      const m = (d.paymentMode || "credit").toLowerCase();
-      if (m in byDate[k]) (byDate[k] as unknown as Record<string, number>)[m] += num(d.grandTotal);
-      else byDate[k].credit += num(d.grandTotal);
+      byDate[k].sales += num(d.total);
+      byDate[k].invoices += Number(d.invoices);
+      const m = ["cash","bank","card","online","credit","cheque"].includes(d.mode) ? d.mode : "credit";
+      (byDate[k] as Record<string, number>)[m] += num(d.total);
     }
     return NextResponse.json({ rows: Object.entries(byDate).map(([date, v]) => ({ date, ...v })).sort((a, b) => a.date.localeCompare(b.date)) });
   }
@@ -943,22 +960,18 @@ export async function GET(req: Request, ctx: { params: Promise<{ tenant: string 
   }
 
   if (type === "top-items") {
-    const lines = await db.select().from(documentLines);
-    const docs = await db.select().from(documents).where(and(docScope, sql`${documents.docType} in ('SINV','POS')`));
-    const ids = new Set(docs.map((d) => d.id));
-    const agg: Record<number, { qty: number; amount: number }> = {};
-    for (const l of lines.filter((x) => ids.has(x.documentId) && x.itemId)) {
-      agg[l.itemId!] ??= { qty: 0, amount: 0 };
-      agg[l.itemId!].qty += num(l.qty);
-      agg[l.itemId!].amount += num(l.amount);
-    }
-    const all = await db.select().from(items);
-    const rows = Object.entries(agg).map(([itemId, v]) => {
-      const it = all.find((x) => x.id === Number(itemId));
-      return { itemId: Number(itemId), code: it?.code, name: it?.name, category: it?.category, ...v };
-    }).sort((a, b) => b.amount - a.amount).slice(0, 20);
+    const amount = sql<string>`coalesce(sum(${documentLines.amount}),0)`;
+    const totals = await db.select({ itemId: items.id, code: items.code, name: items.name, category: items.category,
+      qty: sql<string>`coalesce(sum(${documentLines.qty}),0)`, amount })
+      .from(documentLines).innerJoin(documents, eq(documentLines.documentId, documents.id)).innerJoin(items, eq(documentLines.itemId, items.id))
+      .where(and(docScope,itemScope,inArray(documents.docType,["SINV","POS"]),sql`${documents.status} != 'Cancelled'`,
+        url.searchParams.has("from") ? gte(documents.date,from) : undefined, url.searchParams.has("to") ? lte(documents.date,to) : undefined))
+      .groupBy(items.id,items.code,items.name,items.category).orderBy(desc(amount),items.id).limit(20);
+    const rows = totals.map(r => ({ ...r, qty: num(r.qty), amount: num(r.amount) }));
     return NextResponse.json({ rows });
   }
 
   return NextResponse.json({ error: "Unknown report type" }, { status: 400 });
 }
+
+export const GET = tenantRoute(handleGET);

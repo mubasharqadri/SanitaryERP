@@ -120,6 +120,7 @@ export default function ErpLayout({ children }: { children: React.ReactNode }) {
   const tenant = useTenantSlug();
   const tp = useTenantPath();
   const path = usePathname();
+  const [demoMode,setDemoMode]=useState(false);
   const [user, setUser] = useState<{ fullName: string; role: string; companyName?: string | null; branchName?: string | null; allBranches?: boolean } | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const collapsed = useSyncExternalStore(subscribeToSidebarPreference, getSidebarPreference, getServerSidebarPreference);
@@ -129,8 +130,8 @@ export default function ErpLayout({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let active = true;
-    api<{ user: { fullName: string; role: string; companyName?: string | null; branchName?: string | null; allBranches?: boolean } | null }>("/api/auth").then((d) => {
-      if (active) setUser(d.user ?? null);
+    api<{ user: { fullName: string; role: string; companyName?: string | null; branchName?: string | null; allBranches?: boolean } | null; demoMode?:boolean }>("/api/auth").then((d) => {
+      if (active) {setUser(d.user ?? null);setDemoMode(!!d.demoMode);}
     }).catch(() => {});
     return () => { active = false; };
   }, []);
@@ -256,7 +257,7 @@ export default function ErpLayout({ children }: { children: React.ReactNode }) {
           </div>
         </aside>
 
-        <main className="min-w-0 flex-1 p-4 md:p-6">{children}</main>
+        <main className="min-w-0 flex-1 p-4 md:p-6">{demoMode&&<div className="no-print mb-3 flex flex-wrap items-center justify-between gap-2 rounded border border-amber-300 bg-amber-100 p-3 text-sm text-amber-950"><b>DEMO MODE — trial data only. Do not enter real business records.</b>{user?.role==="admin"&&<Link className="font-semibold underline" href={tp("/settings/backup")}>Clear Demo & Activate Live</Link>}</div>}{children}</main>
       </div>
     </div>
   );

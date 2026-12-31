@@ -29,6 +29,7 @@ async function allocateNo(
   prefix: string,
   dateStr: string,
   executor: DbExecutor = db,
+  preferred?: string,
 ): Promise<string> {
   const period = periodOf(dateStr);
   return executor.transaction(async (tx) => {
@@ -38,6 +39,18 @@ async function allocateNo(
       .where(and(eq(sequences.prefix, prefix), eq(sequences.period, period)));
     let candidate = seqRows[0] ? seqRows[0].lastNo + 1 : await recoverNextNo(table, prefix, period, tx);
     const col = table === "documents" ? documents.docNo : vouchers.voucherNo;
+    // Preserve a valid source voucher number if it is unused; otherwise use our locked sequence.
+    if (preferred && table === "vouchers") {
+      const tail=Number(preferred.split("-").at(-1));
+      if(Number.isSafeInteger(tail) && tail>0 && tail<=999999999 && preferred===docNoFor(prefix,dateStr,tail)) {
+        const exists=await tx.select({id:col}).from(vouchers).where(eq(col,preferred)).limit(1);
+        if(!exists[0]) {
+          const high=Math.max(seqRows[0]?.lastNo??0,candidate-1,tail);
+          await tx.insert(sequences).values({prefix,period,lastNo:high}).onConflictDoUpdate({target:[sequences.prefix,sequences.period],set:{lastNo:high}});
+          return preferred;
+        }
+      }
+    }
     let no = docNoFor(prefix, dateStr, candidate);
     const clash = await tx.select({ id: col }).from(table === "documents" ? documents : vouchers).where(eq(col, no)).limit(1);
     if (clash[0]) {
@@ -58,9 +71,9 @@ export async function nextDocNo(docType: string, dateStr: string, executor: DbEx
   return allocateNo("documents", prefix, dateStr, executor);
 }
 
-export async function nextVoucherNo(vType: string, dateStr: string, executor: DbExecutor = db): Promise<string> {
+export async function nextVoucherNo(vType: string, dateStr: string, executor: DbExecutor = db, preferred?:string): Promise<string> {
   const prefix = VOUCHER_PREFIX[vType] ?? vType;
-  return allocateNo("vouchers", prefix, dateStr, executor);
+  return allocateNo("vouchers", prefix, dateStr, executor, preferred);
 }
 
 /* ---------- Party settlement rules (receipts, payments, refunds, cheques) ---------- */
@@ -110,8 +123,9 @@ export function settlementEffect(v: SettlementVoucher, partyType: string): numbe
   return 0;
 }
 
-export async function accountIdByCode(code: string, executor: DbExecutor = db): Promise<number | null> {
-  const rows = await executor.select().from(accounts).where(eq(accounts.code, code)).limit(1);
+export async function accountIdByCode(code: string, executor: DbExecutor, companyId: number | null | undefined): Promise<number | null> {
+  if (!companyId) throw new Error("Company is required for accounting posting");
+  const rows = await executor.select({id:accounts.id}).from(accounts).where(and(eq(accounts.code, code),eq(accounts.companyId,companyId),eq(accounts.active,true))).limit(1);
   return rows[0]?.id ?? null;
 }
 
@@ -302,7 +316,7 @@ export async function postStock(
   docType: string,
   dateStr: string,
   warehouseId: number | null,
-  lines: Array<{ itemId?: number | null; qty: number; rate: number; returnCondition?: string; adjDirection?: string }>,
+  lines: Array<{ itemId?: number | null; qty: number; rate: number; returnCondition?: string; adjDirection?: string; itemType?: string }>,
   direction: "in" | "out" | "none",
   narration: string,
   companyId: number | null = null,
@@ -312,7 +326,7 @@ export async function postStock(
   if (direction === "none") return;
   return executor.transaction(async (tx) => {
     for (const l of lines) {
-      if (!l.itemId) continue;
+      if (!l.itemId || l.itemType === "services") continue;
 
       // Damaged/broken sales returns ARE recorded at their real quantity so the ledger and the
       // damaged/broken report stay visible, but stockMap() excludes them from SALEABLE stock
@@ -358,16 +372,16 @@ export async function postFinancialVoucher(opts: {
     const st = num(opts.salesTax);
     const ft = num(opts.furtherTax);
     const ait = num(opts.aitAmount);
-    const recvId = await accountIdByCode("1100", tx);
-    const payId = await accountIdByCode("2001", tx);
-    const salesId = await accountIdByCode("4000", tx);
-    const purchId = await accountIdByCode("5000", tx);
-    const cashId = await accountIdByCode("1001", tx);
-    const bankId = await accountIdByCode("1002", tx);
-    const taxId = await accountIdByCode("2100", tx);
-    const ftId = (await accountIdByCode("2110", tx)) ?? taxId;
-    const aitRecvId = await accountIdByCode("1310", tx);
-    const aitPayId = await accountIdByCode("2200", tx);
+    const recvId = await accountIdByCode("1100", tx, companyId);
+    const payId = await accountIdByCode("2001", tx, companyId);
+    const salesId = await accountIdByCode("4000", tx, companyId);
+    const purchId = await accountIdByCode("5000", tx, companyId);
+    const cashId = await accountIdByCode("1001", tx, companyId);
+    const bankId = await accountIdByCode("1002", tx, companyId);
+    const taxId = await accountIdByCode("2100", tx, companyId);
+    const ftId = (await accountIdByCode("2110", tx, companyId)) ?? taxId;
+    const aitRecvId = await accountIdByCode("1310", tx, companyId);
+    const aitPayId = await accountIdByCode("2200", tx, companyId);
 
     const isSale = docType === "SINV" || docType === "POS";
     const isPurch = docType === "PINV";
@@ -400,8 +414,8 @@ export async function postFinancialVoucher(opts: {
     // Net positive → Dr Inventory / Cr Adjustment; net negative → Dr Adjustment / Cr Inventory.
     // ADJ carries no sales tax / AIT (enforced at the API), so grandTotal here is the pure stock value.
     if (isAdj) {
-      const invId = await accountIdByCode("1200", tx);
-      const adjId = (await accountIdByCode("5600", tx)) ?? invId;
+      const invId = await accountIdByCode("1200", tx, companyId);
+      const adjId = await accountIdByCode("5600", tx, companyId);
       if (!invId || !adjId) throw new Error("Missing required system account: 1200 or 5600");
       if (grandTotal === 0) return;
       const amt = String(round2(Math.abs(grandTotal)));
