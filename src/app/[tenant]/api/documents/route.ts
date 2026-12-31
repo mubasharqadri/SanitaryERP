@@ -13,6 +13,7 @@ import { num, todayISO } from "@/lib/utils";
 import { nextDocNo, computeTotals, postStock, postFinancialVoucher, deleteDocumentCascade, audit, round2, syncPurchaseRates } from "@/lib/posting";
 import { getTaxSettings, aitRateFor, computeInvoiceTax, validateNTN, validateSTRN, type AitSection, type FilerStatus } from "@/lib/tax";
 import { getFbrSettings } from "@/lib/fbr";
+import { claimImportPosting, completeImportPosting, importPostingErrorResponse, getImportPosting } from "@/lib/import-posting";
 import { defaultAitSection, hasDocumentLineIdentity, requiresStockWarehouse } from "@/lib/document-validation";
 import { syncDocument } from "@/app/[tenant]/api/fbr/route";
 import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
@@ -31,7 +32,7 @@ const FBR_TYPES = ["SINV", "POS", "SRET"];
  *  still as JSON with the real message. */
 function documentSaveError(e: unknown) {
   const msg = e instanceof Error ? e.message : "Save failed";
-  console.error("documents save failed:", e);
+  console.error("documents save failed:", e instanceof Error ? e.name : "UnknownError");
   const status = /missing required|unsupported|not supported|does not exist|invalid|required|duplicate|violates/i.test(msg) ? 400 : 500;
   return NextResponse.json({ error: status===400 && !/failed query|params:|select .* from|insert into/i.test(msg) ? msg : "Document save failed. Reload and try again or contact the administrator." }, { status });
 }
@@ -548,6 +549,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   let doc: typeof documents.$inferSelect;
   try {
     doc = await db.transaction(async (tx) => {
+    const importId=await claimImportPosting(tx,docType.toLowerCase(),writeScope,user.id);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('erp-stock'), ${writeScope.companyId})`);
     const checkReturn=await validateReturnCaps(docType,linkedInvoiceId,partyId,lines,undefined,tx);
     const checkStock=await validateSaleLineRules({docType,lines,warehouseId:h.warehouseId?Number(h.warehouseId):null,companyId:writeScope.companyId,user},tx);
@@ -583,15 +585,13 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       companyId: writeScope.companyId, branchId: writeScope.branchId, createdBy: user.id,
     }).returning();
     const createdDoc = dRows[0];
-    for (let idx = 0; idx < lines.length; idx++) {
-      const l = lines[idx];
-      const rawL = rawLines[idx];
-      let desc = l.description || "";
-      if (l.itemId) {
-        const it = await tx.select().from(items).where(eq(items.id, Number(l.itemId))).limit(1);
-        if (it[0] && !desc) desc = it[0].name;
-      }
-      await tx.insert(documentLines).values({
+    const missingNames=[...new Set(lines.filter(l=>l.itemId&&!l.description).map(l=>Number(l.itemId)))];
+    const names=missingNames.length?await tx.select({id:items.id,name:items.name}).from(items).where(inArray(items.id,missingNames)):[];
+    const nameMap=new Map(names.map(x=>[x.id,x.name]));
+    await tx.insert(documentLines).values(lines.map((l,idx)=>{
+      const rawL=rawLines[idx];
+      const desc=l.description||(l.itemId?nameMap.get(Number(l.itemId)):"")||"";
+      return {
         documentId: createdDoc.id, itemId: l.itemId ? Number(l.itemId) : null,
         description: desc || null, qty: String(l.qty), unit: l.unit || "PCS",
         rate: String(l.rate), discountPct: String(l.discountPct ?? 0),
@@ -602,8 +602,8 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
         furtherTaxRate: String(l.furtherTaxRate), furtherTax: String(l.furtherTax),
         taxExempt: l.taxExempt,
         aitSection: l.aitSection, aitRate: String(l.aitRate), aitAmount: String(l.aitAmount),
-      });
-    }
+      };
+    }));
     const dir = STOCK_DIR[docType] ?? "none";
     await postStock(createdDoc.id, docType, date, createdDoc.warehouseId, lines.map((l, idx) => ({ itemId: l.itemId ? Number(l.itemId) : null, qty: num(l.qty), rate: num(l.rate), itemType:l.itemType, returnCondition: rawLines[idx]?.returnCondition || "normal", adjDirection: l.adjDirection === "out" ? "out" : "in" })), dir, `${docType} ${docNo}`, writeScope.companyId, writeScope.branchId, tx);
     if (docType === "PINV") await syncPurchaseRates(tx, writeScope.companyId, writeScope.branchId, lines.map((l) => l.itemId ? Number(l.itemId) : 0), user);
@@ -614,15 +614,16 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       createdBy: user.id, companyId: writeScope.companyId, branchId: writeScope.branchId, currencyId: createdDoc.currencyId,
     }, tx);
     await audit(user.id, user.username, "create", "documents", String(createdDoc.id), { docType, docNo, grandTotal, salesTax, furtherTax, ait: aitAmount }, tx);
+    await completeImportPosting(tx,importId,docNo);
     return createdDoc;
     });
   } catch (e) {
-    return documentSaveError(e);
+    return importPostingErrorResponse(e) ?? documentSaveError(e);
   }
 
   // Auto-sync to FBR
   let fbrResult: unknown = null;
-  if (FBR_TYPES.includes(docType) && fbr.autoSync) {
+  if (!getImportPosting() && FBR_TYPES.includes(docType) && fbr.autoSync) {
     try {
       fbrResult = await syncDocument(doc.id, user);
     } catch (e) {

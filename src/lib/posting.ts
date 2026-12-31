@@ -29,6 +29,7 @@ async function allocateNo(
   prefix: string,
   dateStr: string,
   executor: DbExecutor = db,
+  preferred?: string,
 ): Promise<string> {
   const period = periodOf(dateStr);
   return executor.transaction(async (tx) => {
@@ -38,6 +39,18 @@ async function allocateNo(
       .where(and(eq(sequences.prefix, prefix), eq(sequences.period, period)));
     let candidate = seqRows[0] ? seqRows[0].lastNo + 1 : await recoverNextNo(table, prefix, period, tx);
     const col = table === "documents" ? documents.docNo : vouchers.voucherNo;
+    // Preserve a valid source voucher number if it is unused; otherwise use our locked sequence.
+    if (preferred && table === "vouchers") {
+      const tail=Number(preferred.split("-").at(-1));
+      if(Number.isSafeInteger(tail) && tail>0 && tail<=999999999 && preferred===docNoFor(prefix,dateStr,tail)) {
+        const exists=await tx.select({id:col}).from(vouchers).where(eq(col,preferred)).limit(1);
+        if(!exists[0]) {
+          const high=Math.max(seqRows[0]?.lastNo??0,candidate-1,tail);
+          await tx.insert(sequences).values({prefix,period,lastNo:high}).onConflictDoUpdate({target:[sequences.prefix,sequences.period],set:{lastNo:high}});
+          return preferred;
+        }
+      }
+    }
     let no = docNoFor(prefix, dateStr, candidate);
     const clash = await tx.select({ id: col }).from(table === "documents" ? documents : vouchers).where(eq(col, no)).limit(1);
     if (clash[0]) {
@@ -58,9 +71,9 @@ export async function nextDocNo(docType: string, dateStr: string, executor: DbEx
   return allocateNo("documents", prefix, dateStr, executor);
 }
 
-export async function nextVoucherNo(vType: string, dateStr: string, executor: DbExecutor = db): Promise<string> {
+export async function nextVoucherNo(vType: string, dateStr: string, executor: DbExecutor = db, preferred?:string): Promise<string> {
   const prefix = VOUCHER_PREFIX[vType] ?? vType;
-  return allocateNo("vouchers", prefix, dateStr, executor);
+  return allocateNo("vouchers", prefix, dateStr, executor, preferred);
 }
 
 /* ---------- Party settlement rules (receipts, payments, refunds, cheques) ---------- */

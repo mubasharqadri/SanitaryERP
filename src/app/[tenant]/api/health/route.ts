@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { sql } from "drizzle-orm";
 import { enterTenant } from "@/lib/tenant";
 import { demoDataEnabled } from "@/lib/seed";
+import { getSessionUser } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -13,8 +14,12 @@ async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string 
   try {
     await db.execute(sql`select 1`);
   } catch {
-    return Response.json({ ok: false, tenant, database: "unreachable" }, { status: 500 });
+    return Response.json({ ok: false }, { status: 503 });
   }
+  // Public liveness is intentionally cheap. Accounting volumes and seed status
+  // are private operational information visible only to a verified admin.
+  const user = await getSessionUser();
+  if (user?.role !== "admin") return Response.json({ok:true});
   // Diagnostic only (counts, never connection details): companies=0 (or
   // "unavailable") means this tenant's database is not migrated/seeded yet.
   let companies: number | null = null;

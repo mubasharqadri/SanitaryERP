@@ -1,4 +1,5 @@
 import { tenantRoute } from "@/lib/tenant";
+import { claimImportPosting, completeImportPosting, ImportPostingError, importPostingErrorResponse, getImportPosting } from "@/lib/import-posting";
 import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
@@ -63,10 +64,11 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   const voucherType = flow === "in" ? (method === "cash" ? "CRV" : "BRV") : (method === "cash" ? "CPV" : "BPV");
 
   let writeScope;
-  try { writeScope = await resolveWriteScope(user as ScopedUser, party.companyId ?? undefined, user.role === "admin" ? (party.branchId ?? undefined) : undefined); }
+  try { const imp=getImportPosting(); writeScope = await resolveWriteScope(user as ScopedUser, party.companyId ?? undefined, imp?.branchId ?? (user.role === "admin" ? (party.branchId ?? undefined) : undefined)); }
   catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid company/branch" }, { status: 400 }); }
 
   const result = await db.transaction(async (tx) => {
+    const importId=await claimImportPosting(tx,isCustomer?"receipt":"payment",writeScope,user.id);
     const cashId = await accountIdByCode("1001", tx, writeScope.companyId);
     const bankId = await accountIdByCode("1002", tx, writeScope.companyId);
     const recvId = await accountIdByCode("1100", tx, writeScope.companyId);
@@ -134,10 +136,12 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       promise = { id: pRows[0].id, promisedDate: String(pRows[0].promisedDate).slice(0, 10) };
     }
     await audit(user.id, user.username, "create", "vouchers", String(v.id), { via: "payments", kind, method, flow, settled, chequeNo }, tx);
+    await completeImportPosting(tx,importId,vNo);
     return { voucher: v, promise };
-  }).catch((e) => ({ error: e instanceof Error ? e.message : "Save failed" } as const));
+  }).catch((e) => e instanceof ImportPostingError ? e : ({ error: e instanceof Error ? e.message : "Save failed" } as const));
+  if(result instanceof ImportPostingError)return importPostingErrorResponse(result)!;
 
-  if ("error" in result) return NextResponse.json({ error: result.error }, { status: 400 });
+  if ("error" in result) return NextResponse.json({ error: /failed query|params:|select .* from|insert into/i.test(result.error) ? "Payment posting failed. Check the input and chart of accounts." : result.error }, { status: 400 });
   return NextResponse.json({
     voucher: result.voucher, settledAmount: settled, promise: result.promise,
     party: { id: party.id, name: party.name, type: party.type },

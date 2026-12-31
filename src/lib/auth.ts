@@ -1,4 +1,4 @@
-import { createHmac, scryptSync, randomBytes, timingSafeEqual } from "crypto";
+import { createHmac, scrypt, scryptSync, randomBytes, timingSafeEqual } from "crypto";
 import { cookies, headers } from "next/headers";
 import { db, getCurrentTenantSlug, type DbExecutor } from "@/db";
 import { users, permissions, branches, companies, authSessions } from "@/db/schema";
@@ -42,6 +42,10 @@ export type SessionUser = {
   allBranches?: boolean;
 };
 
+/** New and reset passwords only; existing hashes remain compatible. */
+export function newPasswordIsValid(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 12 && Buffer.byteLength(value, "utf8") <= 1024 && /\S/.test(value);
+}
 export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex");
   const hash = scryptSync(password, salt, 64).toString("hex");
@@ -62,11 +66,19 @@ export function verifyPassword(password: string, stored: string): boolean {
   }
 }
 
-const DUMMY_PASSWORD_HASH = hashPassword("not-a-valid-login-password");
+// A dummy comparison uses the same legacy scrypt parameters as real passwords.
+const DUMMY_PASSWORD_HASH = "8ec3a259ab3ad711dc464cf3456f7d55:" + "00".repeat(64);
 
 /** Always perform a password hash comparison, including for unknown or inactive users. */
-export function verifyLoginPassword(password: string, stored?: string): boolean {
-  return verifyPassword(password, stored ?? DUMMY_PASSWORD_HASH);
+export async function verifyLoginPassword(password: string, stored?: string): Promise<boolean> {
+  const candidate = stored ?? DUMMY_PASSWORD_HASH;
+  if (Buffer.byteLength(password, "utf8") > 1024) return false;
+  const validShape = /^[a-f0-9]{32}:[a-f0-9]{128}$/i.test(candidate);
+  const [salt, hash] = (validShape ? candidate : DUMMY_PASSWORD_HASH).split(":");
+  try {
+    const derived = await new Promise<Buffer>((resolve,reject) => scrypt(password,salt,64,(err,key)=>err?reject(err):resolve(key)));
+    return validShape && stored !== undefined && timingSafeEqual(derived,Buffer.from(hash,"hex"));
+  } catch { return false; }
 }
 
 function sign(payload: string): string {
@@ -82,7 +94,11 @@ export async function issueSession(u: SessionUser, passwordHash: string, updated
   const exp = Math.floor(Date.now()/1000) + SESSION_MAX_AGE;
   await db.delete(authSessions).where(lt(authSessions.expiresAt, new Date()));
   await db.insert(authSessions).values({id:sid, userId:u.id, expiresAt:new Date(exp*1000)});
-  return encodeSession({...u,sid,exp,stamp:fingerprint(passwordHash,u.role,updatedAt)});
+  // Never include potentially large avatars in the cookie. Database lookups
+  // supply current profile details after authentication.
+  const { picture: _picture, ...claims } = u;
+  void _picture;
+  return encodeSession({...claims,sid,exp,stamp:fingerprint(passwordHash,u.role,updatedAt)});
 }
 export function encodeSession(u: SessionToken): string {
   const payload = Buffer.from(JSON.stringify(u)).toString("base64url");
@@ -91,8 +107,10 @@ export function encodeSession(u: SessionToken): string {
 
 export function decodeSession(token: string | undefined | null): SessionToken | null {
   if (!token) return null;
-  const [payload, sig] = token.split(".");
-  if (!payload || !sig) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2 || token.length > 8192) return null;
+  const [payload, sig] = parts;
+  if (!payload || !/^[a-f0-9]{64}$/.test(sig)) return null;
   try {
     const expected = sign(payload);
     const a = Buffer.from(sig, "utf8");

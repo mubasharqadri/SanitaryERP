@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { enterTenantContext, runTenantContext } from "@/db";
 import { isCatalogSlug, normalizeSlug } from "@/lib/tenant-catalog";
+import { isPublicApi, mutationOriginAllowed } from "@/lib/request-security";
 import { decodeSession, getSessionCookieValues, getSessionUser, type SessionUser } from "@/lib/auth";
 
 /*
@@ -60,6 +61,16 @@ export function tenantRoute<P extends {tenant:string}>(handler: (req:Request, ct
   return async (req:Request, ctx:{params:Promise<P>}) => {
     const slug=normalizeSlug((await ctx.params).tenant);
     if (!isCatalogSlug(slug)) return NextResponse.json({error:"Unknown tenant"},{status:404});
-    return runTenantContext(slug,()=>handler(req,ctx));
+    if (!mutationOriginAllowed(req)) return NextResponse.json({error:"Cross-origin write requests are not allowed."},{status:403,headers:{"Cache-Control":"private, no-store"}});
+    try {
+      const response = await runTenantContext(slug,()=>handler(req,ctx));
+      if (!isPublicApi(req)) response.headers.set("Cache-Control","private, no-store");
+      return response;
+    } catch {
+      // PostgreSQL/driver exception strings can contain full SQL, values and credentials.
+      // Do not disclose them to clients or shared deployment logs.
+      console.error("Tenant API request failed", { method:req.method });
+      return NextResponse.json({error:"Server could not complete the request. Try again or contact the administrator."},{status:500,headers:{"Cache-Control":"private, no-store"}});
+    }
   };
 }

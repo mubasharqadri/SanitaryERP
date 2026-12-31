@@ -22,6 +22,20 @@
       "when": 1798650038643,
       "tag": "0002_scoped_attachments",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798734670810,
+      "tag": "0003_bulk_import_receipts",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798734969328,
+      "tag": "0004_scoped_reporting_indexes",
+      "breakpoints": true
     }
   ]
 }

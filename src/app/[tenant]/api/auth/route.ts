@@ -5,9 +5,10 @@ import { users, companies, branches } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import { verifyLoginPassword, issueSession, revokeCurrentSession, sessionCookie, clearSessionCookie, legacyClearSessionCookie, getSessionUser, getUserPermissions } from "@/lib/auth";
 import { ensureSeed } from "@/lib/seed";
-import { clearDurableLoginAttempts, reserveLoginAttempt } from "@/lib/rate-limit";
+import { clearDurableLoginAttempts, loginSourceBudget, reserveLoginAttempt } from "@/lib/rate-limit";
 import { enterTenant } from "@/lib/tenant";
 import { normalizeSlug as normalizeTenantSlug } from "@/lib/tenant-catalog";
+import { readBodyBounded, RequestTooLarge } from "@/lib/request-security";
 
 export const dynamic = "force-dynamic";
 
@@ -62,15 +63,14 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   const tenant = normalizeTenantSlug(rawTenant);
   const gate = enterTenant(tenant);
   if (gate) return gate;
+  let body: Record<string,unknown>;
   try {
-    await ensureSeed();
-  } catch {
-    return NextResponse.json(
-      { error: "Server database is not ready yet. Check this tenant's database configuration (and SEED_ADMIN_PASSWORD / SEED_CASHIER_PASSWORD on a new database), then try again." },
-      { status: 503 },
-    );
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(await readBodyBounded(req, 16 * 1024)));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid body");
+    body = parsed as Record<string,unknown>;
+  } catch (error) {
+    return NextResponse.json({error:error instanceof RequestTooLarge ? "Request body too large" : "Invalid login request"},{status:error instanceof RequestTooLarge?413:400});
   }
-  const body = await req.json().catch(() => ({}));
   if (body.action === "logout") {
     await revokeCurrentSession();
     const res = NextResponse.json({ ok: true });
@@ -80,7 +80,15 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   }
 
   const { username, password } = body as { username?: string; password?: string };
-  if (typeof username !== "string" || typeof password !== "string" || !username.trim() || !password || username.length > 60 || password.length > 1024) return NextResponse.json({ error: "Username and password required" }, { status: 400 });
+  if (typeof username !== "string" || typeof password !== "string" || !username.trim() || !password || username.length > 60 || Buffer.byteLength(password,"utf8") > 1024) return NextResponse.json({ error: "Username and password required" }, { status: 400 });
+  try {
+    await ensureSeed();
+  } catch {
+    return NextResponse.json({error:"Server database is not ready yet. Contact the administrator."},{status:503});
+  }
+  const source = loginSourceBudget(req, tenant);
+  const sourceLimit = await reserveLoginAttempt(source.key, source.max);
+  if (!sourceLimit.allowed) return NextResponse.json({error:"Too many login requests. Try again later."},{status:429,headers:{"Retry-After":String(sourceLimit.retryAfter)}});
   const loginKey = `${tenant}:${username.trim().toLowerCase().slice(0, 60)}`;
   const limit = await reserveLoginAttempt(loginKey);
   if (!limit.allowed) {
@@ -92,7 +100,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
 
   const rows = await db.select().from(users).where(eq(users.username, username.trim())).limit(1);
   const u = rows[0];
-  const passwordValid = verifyLoginPassword(password, u?.active ? u.passwordHash : undefined);
+  const passwordValid = await verifyLoginPassword(password, u?.active ? u.passwordHash : undefined);
   if (!u || !u.active || !passwordValid) {
     return NextResponse.json({ error: "Invalid username or password" }, { status: 401 });
   }
@@ -106,6 +114,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   const selectedBranchId = body.branchId === "" || body.branchId === null || body.branchId === undefined ? null : Number(body.branchId);
   let branch: typeof branches.$inferSelect | null = null;
   if (selectedBranchId !== null) {
+    if (!Number.isSafeInteger(selectedBranchId) || selectedBranchId < 1) return NextResponse.json({error:"Invalid branch selection."},{status:400});
     const b = await db.select().from(branches).where(and(eq(branches.id, selectedBranchId), eq(branches.companyId, companyId), eq(branches.active, true))).limit(1);
     if (!b[0]) return NextResponse.json({ error: "Selected branch does not belong to this company or is inactive." }, { status: 400 });
     branch = b[0];

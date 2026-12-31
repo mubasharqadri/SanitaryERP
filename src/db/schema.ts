@@ -268,6 +268,7 @@ export const parties = pgTable(
   },
   (t) => [
     index("parties_type_idx").on(t.type),
+    index("parties_company_type_name_idx").on(t.companyId,t.type,t.name,t.id),
     index("parties_name_idx").on(t.name),
     index("parties_city_idx").on(t.city),
     index("parties_salesman_idx").on(t.salesmanId),
@@ -502,6 +503,8 @@ export const documents = pgTable(
   (t) => [
     uniqueIndex("documents_docno_uidx").on(t.docNo),
     index("documents_doctype_idx").on(t.docType),
+    index("documents_scope_type_date_idx").on(t.companyId,t.branchId,t.docType,t.date,t.id),
+    index("documents_scope_party_date_idx").on(t.companyId,t.branchId,t.partyId,t.date,t.id),
     index("documents_date_idx").on(t.date),
     index("documents_party_idx").on(t.partyId),
     index("documents_status_idx").on(t.status),
@@ -612,6 +615,7 @@ export const vouchers = pgTable(
   (t) => [
     uniqueIndex("vouchers_no_uidx").on(t.voucherNo),
     index("vouchers_type_idx").on(t.voucherType),
+    index("vouchers_scope_party_date_idx").on(t.companyId,t.branchId,t.partyId,t.date,t.id),
     index("vouchers_date_idx").on(t.date),
     index("vouchers_party_idx").on(t.partyId),
     index("vouchers_company_idx").on(t.companyId),
@@ -814,6 +818,7 @@ export const stockLedger = pgTable(
   },
   (t) => [
     index("stock_ledger_item_idx").on(t.itemId),
+    index("stock_scope_item_warehouse_date_idx").on(t.companyId,t.branchId,t.itemId,t.warehouseId,t.date,t.id),
     index("stock_ledger_date_idx").on(t.date),
     index("stock_ledger_doctype_idx").on(t.docType),
     index("stock_ledger_doc_idx").on(t.documentId),
@@ -974,3 +979,17 @@ export type Item = typeof items.$inferSelect;
 export type Document = typeof documents.$inferSelect;
 export type TaxSettings = typeof taxSettings.$inferSelect;
 export type FbrSettings = typeof fbrSettings.$inferSelect;
+
+/** Durable, tenant-local receipt for each financial import; prevents re-posting on retries. */
+export const importReferences = pgTable("import_references", {
+  id: serial("id").primaryKey(),
+  companyId: integer("company_id").notNull().references(() => companies.id, {onDelete:"restrict"}),
+  branchId: integer("branch_id").notNull().references(() => branches.id, {onDelete:"restrict"}),
+  entity: varchar("entity",{length:24}).notNull(),
+  externalRef: varchar("external_ref",{length:120}).notNull(),
+  fingerprint: varchar("fingerprint",{length:64}).notNull(),
+  sourceNo: varchar("source_no",{length:120}),
+  localNo: varchar("local_no",{length:40}),
+  userId: integer("user_id").references(() => users.id,{onDelete:"set null"}),
+  createdAt: timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+}, t=>[uniqueIndex("import_reference_scope_uidx").on(t.companyId,t.branchId,t.entity,t.externalRef)]);

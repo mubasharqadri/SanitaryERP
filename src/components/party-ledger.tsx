@@ -45,7 +45,7 @@ export function PartyLedgerPage({ type, title, icon }: { type: "customer" | "ven
   // Preselect party from ?partyId= (e.g. link from Customers/Vendors detail)
   const preDone = useRef(false);
   useEffect(() => {
-    if (preDone.current) return;
+    if (preDone.current || !partyData) return;
     preDone.current = true;
     const q = new URLSearchParams(window.location.search);
     const pid = q.get("partyId");

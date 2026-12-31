@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, useApi, PageHead, Btn, Card, Field, inputCls, SearchInput, Table, Badge, Modal, money, useToast, MultiFileUploader, PicUploader, useTenantPath } from "@/components/erp";
 
 export type Party = {
@@ -22,10 +22,17 @@ const FILER_LABEL: Record<string, string> = { filer: "Filer ✓", late_filer: "L
 
 export function PartyManager({ type, title, icon }: { type: "customer" | "vendor"; title: string; icon: string }) {
   const tp = useTenantPath();
-  const { data, loading, reload } = useApi<{ parties: Party[] }>(`/api/parties?type=${type}`);
+  const [q, setQ] = useState("");
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const pageSize = 50;
+  useEffect(() => {
+    const timer = window.setTimeout(() => { setSearch(q.trim()); setPage(1); }, 250);
+    return () => window.clearTimeout(timer);
+  }, [q]);
+  const { data, loading, reload } = useApi<{ parties: Party[]; total: number; page: number; pageSize: number }>(`/api/parties?type=${type}&page=${page}&pageSize=${pageSize}&search=${encodeURIComponent(search)}`);
   const { data: smData } = useApi<{ rows: Array<{ id: number; name: string }> }>("/api/admin?entity=salesmen");
   const { data: cityData } = useApi<{ cities: Array<{ id: number; name: string; province: string | null; active: boolean }> }>("/api/cities");
-  const [q, setQ] = useState("");
   const [show, setShow] = useState(false);
   const [edit, setEdit] = useState<Party | null>(null);
   const [form, setForm] = useState<Record<string, unknown>>({ ...EMPTY });
@@ -34,7 +41,9 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
   const { msg, setMsg, toast } = useToast();
   const set = (k: string, v: unknown) => setForm((f) => ({ ...f, [k]: v }));
 
-  const list = (data?.parties ?? []).filter((p) => !q || (p.name + (p.nameUrdu ?? "") + p.city + p.phone).toLowerCase().includes(q.toLowerCase()));
+  const list = data?.parties ?? [];
+  const total = data?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
   const cityOptions = cityData?.cities ?? [];
   const selectedCityRec = cityOptions.find((c) => c.name === String(form.city ?? ""));
   const { data: areaData } = useApi<{ areas: Array<{ id: number; name: string; active: boolean }> }>(selectedCityRec ? `/api/cities?cityId=${selectedCityRec.id}` : "/api/cities?cityId=0");
@@ -78,7 +87,7 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
 
   return (
     <div>
-      <PageHead title={`${icon} ${title}`} sub={`${list.length} ${type}s · live outstanding balances · filer status drives AIT u/s 153`}
+      <PageHead title={`${icon} ${title}`} sub={`${total} ${type}s · live outstanding balances · filer status drives AIT u/s 153`}
         actions={<><SearchInput value={q} onChange={setQ} placeholder={`Search ${type}s…`} /><Btn onClick={() => { setEdit(null); setForm({ ...EMPTY }); setShow(true); }}>+ New {type === "customer" ? "Customer" : "Vendor"}</Btn></>} />
       {loading ? <div className="text-slate-500">Loading…</div> : (
         <Table head={["Photo", "Name", "City/Area", "Filer / ST", "NTN / STRN", "Outstanding", "Credit Limit", "Sites", "Status", ""]}>
@@ -111,6 +120,13 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
           ))}
         </Table>
       )}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm text-slate-600" aria-label="List pagination">
+        <span>{total ? `${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, total)} of ${total}` : "No matching records"} · Page {page} / {pages}</span>
+        <div className="flex gap-2">
+          <button type="button" className="rounded border px-3 py-1 disabled:opacity-50" disabled={loading || page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>Previous</button>
+          <button type="button" className="rounded border px-3 py-1 disabled:opacity-50" disabled={loading || page >= pages} onClick={() => setPage(p => p + 1)}>Next</button>
+        </div>
+      </div>
       {show && (
         <Modal title={edit ? `Edit ${type}` : `New ${type}`} onClose={() => setShow(false)}>
           <div className="space-y-4">
@@ -225,7 +241,7 @@ export function PartyManager({ type, title, icon }: { type: "customer" | "vendor
             <div className="flex gap-2"><input type="number" className={inputCls} placeholder="Limit" value={siteForm.creditLimit} onChange={(e) => setSiteForm({ ...siteForm, creditLimit: Number(e.target.value) })} /><Btn onClick={addSite}>Add</Btn></div>
           </div>
           {detail.ledger && detail.ledger.length > 0 && (<>
-            <h3 className="mb-2 mt-5 font-bold">📒 Party Ledger {detail.party.type === "vendor" ? "(Payable)" : "(Receivable)"}</h3>
+            <h3 className="mb-2 mt-5 font-bold">📒 Recent Party Ledger (last 50 movements) {detail.party.type === "vendor" ? "(Payable)" : "(Receivable)"}</h3>
             <div className="max-h-80 overflow-y-auto">
             <Table head={["Date", "Ref", "Description", "Debit", "Credit", "Balance"]}>
               {detail.ledger.map((e, i) => (

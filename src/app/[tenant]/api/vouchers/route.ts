@@ -1,6 +1,7 @@
 import { validateReferences } from "@/lib/write-validation";
 import { validateVoucherLines } from "@/lib/financial-validation";
 import { tenantRoute } from "@/lib/tenant";
+import { claimImportPosting, completeImportPosting, importPostingErrorResponse, getImportPosting } from "@/lib/import-posting";
 import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
@@ -116,7 +117,8 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   try{await validateReferences(writeScope,{accountIds:lines.map(l=>l.accountId),partyIds:[h.partyId,...lines.map(l=>l.partyId)]});}
   catch(e){return NextResponse.json({error:e instanceof Error?e.message:"Invalid references"},{status:400});}
   const voucher = await db.transaction(async (tx) => {
-    const vNo = await nextVoucherNo(vType, date, tx);
+    const importId=await claimImportPosting(tx,"voucher",writeScope,user.id);
+    const vNo = await nextVoucherNo(vType, date, tx,getImportPosting()?.sourceNo);
     const vRows = await tx.insert(vouchers).values({
       voucherType: vType, voucherNo: vNo, date, narration: h.narration || null,
       partyId: h.partyId ? Number(h.partyId) : null,
@@ -126,8 +128,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       createdBy: user.id, totalDebit: String(td), totalCredit: String(tc),
       documents: h.documents || null,
     }).returning();
-    for (const l of lines) {
-      await tx.insert(voucherLines).values({
+    await tx.insert(voucherLines).values(lines.map(l=>({
         voucherId: vRows[0].id,
         accountId: Number(l.accountId),
         debit: String(num(l.debit)),
@@ -137,11 +138,12 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
         analyticalDistribution: l.analyticalDistribution || null,
         chequeNo: l.chequeNo || null,
         chequeDate: l.chequeDate || null,
-      });
-    }
+      })));
     await audit(user.id, user.username, "create", "vouchers", String(vRows[0].id), { vType, vNo, total: td }, tx);
+    await completeImportPosting(tx,importId,vNo);
     return vRows[0];
-  });
+  }).catch(e=>{const response=importPostingErrorResponse(e);if(response)return response;console.error("voucher posting failed",e instanceof Error?e.name:"UnknownError");return NextResponse.json({error:"Voucher posting failed; verify amounts and account setup."},{status:400});});
+  if(voucher instanceof Response)return voucher;
   return NextResponse.json({ voucher });
 }
 

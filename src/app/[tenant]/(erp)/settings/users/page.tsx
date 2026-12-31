@@ -42,6 +42,7 @@ export default function UsersPage() {
     setForm({ ...form, companyId: value, branchId: form.role === "admin" ? "" : (ho ? String(ho.id) : "") });
   }
   async function save() {
+    if (form.password && (form.password.length < 12 || new TextEncoder().encode(form.password).byteLength > 1024)) return setMsg("!Password must contain at least 12 characters (maximum 1024 UTF-8 bytes).");
     if (!edit && (!form.username || !form.password)) return setMsg("!Username & password required");
     if (form.role !== "admin" && (!form.companyId || !form.branchId)) return setMsg("!Assign non-admin staff to a company and branch.");
     try {
@@ -84,7 +85,7 @@ export default function UsersPage() {
             <Field label="Role"><select className={inputCls} value={form.role} onChange={(e) => { const role = e.target.value; setForm({ ...form, role, branchId: role === "admin" ? "" : form.branchId }); }}>
               {["admin", "manager", "cashier", "user"].map((r) => <option key={r} value={r}>{r}</option>)}
             </select></Field>
-            <Field label={edit ? "New Password (blank = keep)" : "Password *"}><input type="password" className={inputCls} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} /></Field>
+            <Field label={edit ? "New Password (12+ characters; blank = keep)" : "Password * (12+ characters)"}><input type="password" className={inputCls} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} /></Field>
             <Field label="Company *"><select className={inputCls} value={form.companyId} onChange={(e) => changeCompany(e.target.value)}><option value="">— Select Company —</option>{companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
             <Field label="Branch *"><select className={inputCls} value={form.branchId} onChange={(e) => setForm({ ...form, branchId: e.target.value })}>
               {form.role === "admin" && <option value="">All branches (Head Office admin)</option>}
