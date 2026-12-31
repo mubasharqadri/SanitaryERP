@@ -288,7 +288,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       if (res.document?.id) {
         try { setViewKind("doc"); setView(await api(`/api/documents?id=${res.document.id}`)); } catch { /* list still shows it */ }
       }
-      let m = `${isEdit ? "Updated" : "Saved"} ${res.document?.docNo ?? "Document"} ✓ Net payable Rs ${money(res.netPayable ?? grand)}`;
+      let m = `${isEdit ? "Updated" : "Saved"} ${res.document?.docNo ?? "Document"} ✓ Net payable Rs ${money(res.netPayable ?? netPayable)}`;
       if (blankDropped) m += ` · ${blankDropped} empty row(s) skipped`;
       if (res.fbr) m += res.fbr.ok ? ` · 📡 FBR ${res.fbr.fbrInvoiceNo} ✓` : ` · 📡 FBR failed: ${(res.fbr.errors ?? []).join("; ")}`;
       setMsg(m);
@@ -380,6 +380,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       <tbody>${rows}
       <tr><td colspan="3"><b>Total</b></td><td><b>${Math.round(totQty * 100) / 100}</b></td><td colspan="5"></td><td><b>${Math.round(totNet * 100) / 100}</b></td><td><b>${Math.round(totST * 100) / 100}</b></td><td></td></tr>
       <tr><td colspan="9"><b>Grand Total</b></td><td colspan="3"><b>${num(d.grandTotal)}</b></td></tr>
+      ${num(d.aitAmount)>0 ? '<tr><td colspan="9">Less AIT</td><td colspan="3">'+(-num(d.aitAmount))+'</td></tr><tr><td colspan="9"><b>Net Payable</b></td><td colspan="3"><b>'+Math.max(0,r2(num(d.grandTotal)-num(d.aitAmount)))+'</b></td></tr>' : ""}
       </tbody></table></body></html>`;
     void exportHtmlXlsx(html, withTenantFileName(`${d.docNo}.xls`)).catch(e=>alert(e instanceof Error?e.message:"Excel export failed"));
   }
@@ -1202,7 +1203,8 @@ function ThermalInvoicePrint({
   const totST = lines.reduce((a, l) => a + num(l.salesTax), 0);
   const totQty = lines.reduce((a, l) => a + num(l.qty), 0);
   const charges = num(d.transportCharges) + num(d.laborCharges);
-  const grand = num(d.grandTotal) || r2(net + totST + num(d.furtherTax) + charges - num(d.aitAmount));
+  const grand = d.grandTotal == null ? r2(net + totST + num(d.furtherTax) + charges) : num(d.grandTotal);
+  const payable = d.docType === "ADJ" ? grand : Math.max(0, r2(grand - num(d.aitAmount)));
   const sep = <div className="border-t border-dashed border-slate-900 my-1.5" />;
   const dispParty = cust ? (d.walkinName || "WALK-IN CUSTOMER") : partyName;
   return (
@@ -1242,9 +1244,12 @@ function ThermalInvoicePrint({
       {num(d.furtherTax) > 0 && <div className="flex justify-between"><span>Further Tax</span><span>{money(num(d.furtherTax))}</span></div>}
       {num(d.transportCharges) > 0 && <div className="flex justify-between"><span>Transport</span><span>{money(num(d.transportCharges))}</span></div>}
       {num(d.laborCharges) > 0 && <div className="flex justify-between"><span>Labor</span><span>{money(num(d.laborCharges))}</span></div>}
-      {num(d.aitAmount) > 0 && <div className="flex justify-between"><span>Less AIT u/s 153</span><span>-{money(num(d.aitAmount))}</span></div>}
-      <div className="mt-0.5 flex justify-between border-y border-slate-900 py-0.5 text-[14px] font-extrabold"><span>GRAND TOTAL</span><span>{money(grand)}</span></div>
-      <div className="text-center text-[10px] italic">{(grand < 0 ? "LESS " : "") + amountInWords(Math.abs(grand)).toUpperCase()} ONLY</div>
+      {num(d.aitAmount) > 0 && <>
+        <div className="flex justify-between"><span>Grand Total (before AIT)</span><span>{money(grand)}</span></div>
+        <div className="flex justify-between"><span>Less AIT u/s 153</span><span>-{money(num(d.aitAmount))}</span></div>
+      </>}
+      <div className="mt-0.5 flex justify-between border-y border-slate-900 py-0.5 text-[14px] font-extrabold"><span>{num(d.aitAmount)>0?"NET PAYABLE":"GRAND TOTAL"}</span><span>{money(payable)}</span></div>
+      <div className="text-center text-[10px] italic">{(payable < 0 ? "LESS " : "") + amountInWords(Math.abs(payable)).toUpperCase()} ONLY</div>
       {num(d.paidAmount) > 0 && <div className="flex justify-between"><span>Paid ({d.paymentMode})</span><span>{money(num(d.paidAmount))}</span></div>}
       {(d.biltyNo || d.driverName) && (
         <div className="mt-1 text-[11px]">
@@ -1298,7 +1303,8 @@ function DocumentPrint({
   const totAIT = Number(d.aitAmount ?? 0);
   const charges = Number(d.transportCharges ?? 0) + Number(d.laborCharges ?? 0);
   const netTotal = r2(totNet + totST + totFT + charges);
-  const grand = Number(d.grandTotal ?? 0) || r2(netTotal - totAIT);
+  const grand = d.grandTotal == null ? netTotal : num(d.grandTotal);
+  const payable = d.docType === "ADJ" ? grand : Math.max(0, r2(grand - totAIT));
 
   const b = "border border-slate-900";
   const cell = compact ? `${b} px-1 py-0.5 align-top` : `${b} px-1.5 py-1 align-top`;
@@ -1429,12 +1435,14 @@ function DocumentPrint({
         {totFT > 0 && <SumRow label="Further Tax u/s 3(1A)" value={totFT} />}
         {Number(d.transportCharges ?? 0) > 0 && <SumRow label="Transport Charges" value={Number(d.transportCharges)} />}
         {Number(d.laborCharges ?? 0) > 0 && <SumRow label="Labor Charges" value={Number(d.laborCharges)} />}
-        <SumRow label="Net Total" value={netTotal} bold />
-        {totAIT > 0 && <SumRow label="Less AIT u/s 153 (withholding)" value={-totAIT} />}
+        {totAIT > 0 && <>
+          <SumRow label="Grand Total (before AIT)" value={grand} bold />
+          <SumRow label="Less AIT u/s 153 (withholding)" value={-totAIT} />
+        </>}
         <div className={`mt-1 flex items-center justify-between border-2 border-slate-900 px-2 py-1 font-extrabold`}>
-          <span>Grand Total :</span><span>{money(grand)}</span>
+          <span>{totAIT>0?"Net Payable :":"Grand Total :"}</span><span>{money(payable)}</span>
         </div>
-        <div className="mt-0.5 text-right text-[10px] italic">{grand < 0 ? "LESS " : ""}{amountInWords(Math.abs(grand)).toUpperCase()} ONLY</div>
+        <div className="mt-0.5 text-right text-[10px] italic">{payable < 0 ? "LESS " : ""}{amountInWords(Math.abs(payable)).toUpperCase()} ONLY</div>
       </div>
 
       {/* ---- Footer: posted by + signature ---- */}

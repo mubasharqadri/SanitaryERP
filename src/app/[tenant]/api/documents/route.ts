@@ -842,7 +842,7 @@ async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }
   } catch (e) {
     return documentSaveError(e);
   }
-  return NextResponse.json({ ok: true, grandTotal });
+  return NextResponse.json({ ok: true, grandTotal, netPayable:first.netPayable });
 }
 
 async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
