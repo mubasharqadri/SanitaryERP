@@ -3,12 +3,13 @@ import {
   companies, branches, currencies, users, permissions, salesmen, accounts,
   warehouses, parties, partySites, items, letterheads, documents, documentLines, vouchers, voucherLines,
   stockLedger, incentives, taxSettings, fbrSettings, cities, areas,
-  brands, categories, colors, units, sizes, designs, paymentPromises,
+  brands, categories, colors, units, sizes, designs, paymentPromises, tenantLifecycle,
 } from "@/db/schema";
 import { PAK_CITIES, PAK_AREAS } from "@/lib/pakistan-geo";
 import { hashPassword } from "@/lib/auth";
+import { tenantEnvironmentValue } from "@/lib/tenant-catalog";
 import { num } from "@/lib/utils";
-import { getTaxSettings } from "@/lib/tax";
+
 import {
   nextDocNo, nextVoucherNo, computeTotals, postStock, postFinancialVoucher,
   syncPurchaseRates, recordRateChange, accountIdByCode, audit, round2,
@@ -157,8 +158,8 @@ async function runSeed(tx: DbExecutor, demo: boolean) {
   if (existing.length > 0) return;
 
   const slug=getCurrentTenantSlug();
-  const adminPassword=process.env[`TENANT_${slug.toUpperCase()}_SEED_ADMIN_PASSWORD`] ?? (demo ? process.env.SEED_ADMIN_PASSWORD : undefined);
-  const cashierPassword=process.env[`TENANT_${slug.toUpperCase()}_SEED_CASHIER_PASSWORD`] ?? (demo ? process.env.SEED_CASHIER_PASSWORD : undefined);
+  const adminPassword=tenantEnvironmentValue(slug,"SEED_ADMIN_PASSWORD") ?? (demo && slug==="default" ? process.env.SEED_ADMIN_PASSWORD : undefined);
+  const cashierPassword=tenantEnvironmentValue(slug,"SEED_CASHIER_PASSWORD") ?? (demo && slug==="default" ? process.env.SEED_CASHIER_PASSWORD : undefined);
   if (!adminPassword || !cashierPassword || adminPassword.length<12 || cashierPassword.length<12 || adminPassword===cashierPassword) {
     throw new Error("Set distinct tenant-specific seed passwords of at least 12 characters.");
   }
@@ -173,7 +174,7 @@ async function runSeed(tx: DbExecutor, demo: boolean) {
   const pkr = curRows.find((c) => c.code === "PKR")!;
 
   const comp = (await tx.insert(companies).values({
-    name: demo ? "Awami ERP" : (process.env[`TENANT_${getCurrentTenantSlug().toUpperCase()}_NAME`] || "New Company"), address: demo ? "Main G.T. Road, Gujranwala, Pakistan" : null,
+    name: tenantEnvironmentValue(getCurrentTenantSlug(),"NAME") || (demo ? "Awami ERP" : "New Company"), address: demo ? "Main G.T. Road, Gujranwala, Pakistan" : null,
     phone: demo ? "055-1234567" : null, email: demo ? "info@alnoorsanitry.pk" : null, ntn: demo ? "1234567-8" : null,
     strn: demo ? "3277876123456" : null, baseCurrencyId: pkr.id, isDefault: true,
   }).returning())[0];
@@ -347,32 +348,33 @@ type DemoVoucherSpec = {
   cheque?: { no: string; date: string; amount: number };
 };
 
-async function runDemoSeed(): Promise<void> {
-  const comps = await db.select().from(companies);
+async function runDemoSeed(tx: DbExecutor): Promise<void> {
+  const comps = await tx.select().from(companies);
   const comp = comps.find((c) => c.isDefault) ?? comps[0];
-  if (!comp) return;
+  if (!comp) throw new Error("Demo enrollment missing company");
 
   // Safety + idempotency: never inject demo transactions into a tenant
   // that already has real documents (and never re-load twice).
-  const existingDocs = await db
+  const existingDocs = await tx
     .select({ id: documents.id })
     .from(documents)
     .where(eq(documents.companyId, comp.id))
     .limit(1);
-  if (existingDocs.length) return;
+  if (existingDocs.length) throw new Error("Demo enrollment requires an empty document ledger");
 
-  const ho = (await db.select().from(branches)
+  const ho = (await tx.select().from(branches)
     .where(and(eq(branches.companyId, comp.id), eq(branches.code, "HO"))).limit(1))[0];
-  const admin = (await db.select().from(users).where(eq(users.username, "admin")).limit(1))[0];
-  const mainWh = (await db.select().from(warehouses)
+  const admin = (await tx.select().from(users).where(eq(users.username, "admin")).limit(1))[0];
+  const mainWh = (await tx.select().from(warehouses)
     .where(and(eq(warehouses.companyId, comp.id), eq(warehouses.code, "WH-01"))).limit(1))[0];
-  if (!ho || !admin || !mainWh) return;
+  if (!ho || !admin || !mainWh) throw new Error("Demo enrollment is missing its required setup");
 
   // Tax configuration is read once (outside the transaction) exactly like
   // the documents API does, so demo totals match live posting rules.
-  const tax = await getTaxSettings();
+  const tax = (await tx.select().from(taxSettings).limit(1))[0];
+  if (!tax) throw new Error("Missing tax defaults during demo provisioning");
 
-  await db.transaction(async (tx) => {
+  {
     const pkr = (await tx.select().from(currencies).where(eq(currencies.code, "PKR")).limit(1))[0]
       ?? (await tx.select().from(currencies).limit(1))[0];
     const currencyId = pkr?.id ?? null;
@@ -799,25 +801,29 @@ async function runDemoSeed(): Promise<void> {
     if (unbalanced.length) {
       throw new Error("Demo seed produced an unbalanced voucher — rolling back demo data.");
     }
-  });
+  }
 
-  console.info(`[seed] demo data loaded for tenant "${getCurrentTenantSlug()}" (company "${comp.name}").`);
+  console.info("[seed] demo data loaded");
 }
 
 /** Explicit enrollment. A populated tenant will never be seeded again. */
-export async function provisionTenant(demo=false) {
+export async function provisionTenant(demo=false, executor:DbExecutor=db) {
   if (demo && !demoDataEnabled()) throw new Error("Demo must be explicitly enabled for this tenant");
-  const created=await db.transaction(async tx=>{
+  const created=await executor.transaction(async tx=>{
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('erp-tenant-provision'))`);
+    const lifecycle=(await tx.select().from(tenantLifecycle).limit(1))[0];
+    if(lifecycle)return false;
     const present=(await tx.select({id:users.id}).from(users).limit(1))[0];
     if (present) return false;
-    if ((await tx.select({id:companies.id}).from(companies).limit(1))[0]) throw new Error("Partially initialized database. Restore/test a clean copy; do not overwrite existing records.");
+    const existingData=await tx.execute(sql`SELECT EXISTS(SELECT 1 FROM companies) OR EXISTS(SELECT 1 FROM documents) OR EXISTS(SELECT 1 FROM vouchers) OR EXISTS(SELECT 1 FROM items) OR EXISTS(SELECT 1 FROM parties) OR EXISTS(SELECT 1 FROM accounts) OR EXISTS(SELECT 1 FROM stock_ledger) AS populated`);
+    if((existingData.rows[0] as {populated:boolean})?.populated)throw new Error("Partially initialized database. Restore/test a clean copy; do not overwrite existing records.");
     await runSeed(tx,demo);
     await tx.insert(taxSettings).values({});
     const c=(await tx.select().from(companies).where(eq(companies.isDefault,true)).limit(1))[0];
     if (c) await tx.insert(fbrSettings).values({companyId:c.id,businessName:c.name,ntn:c.ntn,strn:c.strn,address:c.address,environment:"sandbox",autoSync:false,isActive:demo});
+    if(demo)await runDemoSeed(tx);
+    await tx.insert(tenantLifecycle).values({id:1,tenantSlug:getCurrentTenantSlug(),mode:demo?"demo":"live"});
     return true;
   });
-  if (created && demo) await runDemoSeed();
   return created;
 }

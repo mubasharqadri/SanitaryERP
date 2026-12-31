@@ -9,6 +9,7 @@ import { clearDurableLoginAttempts, loginSourceBudget, reserveLoginAttempt } fro
 import { enterTenant } from "@/lib/tenant";
 import { normalizeSlug as normalizeTenantSlug } from "@/lib/tenant-catalog";
 import { readBodyBounded, RequestTooLarge } from "@/lib/request-security";
+import { tenantDemoMode } from "@/lib/demo-lifecycle";
 
 export const dynamic = "force-dynamic";
 
@@ -55,6 +56,7 @@ async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }
   return NextResponse.json({
     user: { ...user, picture: dbu[0]?.picture ?? null, companyName: company[0]?.name ?? null, branchName: user.allBranches ? "All Branches" : branch[0]?.name ?? null },
     permissions: perms,
+    demoMode:(await tenantDemoMode(tenant))==="demo",
   });
 }
 

@@ -993,3 +993,14 @@ export const importReferences = pgTable("import_references", {
   userId: integer("user_id").references(() => users.id,{onDelete:"set null"}),
   createdAt: timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
 }, t=>[uniqueIndex("import_reference_scope_uidx").on(t.companyId,t.branchId,t.entity,t.externalRef)]);
+
+/** A tenant must have been enrolled as demo at initial provisioning to be eligible for one-way activation. */
+export const tenantLifecycle = pgTable("tenant_lifecycle", {
+  id: integer("id").primaryKey().default(1),
+  tenantSlug: varchar("tenant_slug",{length:63}).notNull(),
+  mode: varchar("mode",{length:12}).notNull(),
+  createdAt: timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+  activatedAt: timestamp("activated_at",{withTimezone:true}),
+  activatedBy: integer("activated_by").references(()=>users.id,{onDelete:"set null"}),
+  activationSummary: jsonb("activation_summary"),
+}, t=>[check("tenant_lifecycle_singleton_chk",sql`${t.id}=1`),check("tenant_lifecycle_mode_chk",sql`${t.mode} in ('demo','live')`)]);

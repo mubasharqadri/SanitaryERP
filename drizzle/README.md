@@ -23,3 +23,5 @@ npm run db:provision -- default
 For an isolated demo deployment, explicitly set SEED_DEMO_DATA=true and SEED_DEMO_TENANTS=default (or the exact dedicated test slug); provide distinct >=12-character seed passwords, run migrations then visit /default/login. Never enable this on a live tenant. Demo setup is opt-in only; no automatic changes to existing tenants.
 
 Use a private Blob store for Vercel attachments. Existing legacy attachment files are left untouched but shared legacy URLs intentionally stop serving them; identify ownership before migration. Server upload limit on Vercel is 4 MB; Windows local mode supports 25 MB. Larger direct-to-Blob client uploads need a separate authorized upload-token workflow.
+
+For a new customer evaluation and permanent activation, see [Demo-to-Live onboarding](../docs/DEMO_TO_LIVE.md). Existing databases without a lifecycle marker are intentionally ineligible for reset.

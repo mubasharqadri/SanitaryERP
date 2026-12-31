@@ -1,4 +1,5 @@
 import { tenantRoute } from "@/lib/tenant";
+import { tenantDemoMode } from "@/lib/demo-lifecycle";
 import { permitted, forbidden } from "@/lib/authorization";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
@@ -24,6 +25,7 @@ export async function syncDocument(docId: number, user: { id: number; username: 
     return { ok: false as const, errors: [built.error], warnings: [] as string[] };
   }
   const { payload, settings } = built;
+  if ((await tenantDemoMode())==="demo"&&settings.environment!=="sandbox")return {ok:false as const,errors:["Live FBR submissions are disabled in demo mode."],warnings:[] as string[]};
   const res = await submitToFbr(payload, settings);
   if (!res.ok) {
     await db.transaction(async (tx) => {

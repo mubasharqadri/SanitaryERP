@@ -13,7 +13,7 @@ async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string 
   const user = auth.user;
   if (user.role !== "admin") return NextResponse.json({ error: "Admin only" }, { status: 403 });
   const data = await db.transaction(async tx => {
-  const data: Record<string,unknown>={ kind:"business-data-export-not-disaster-recovery",schemaVersion:2, exportedAt: new Date().toISOString(), exportedBy: user.username };
+  const data: Record<string,unknown>={ kind:"business-data-export-not-disaster-recovery",schemaVersion:3, exportedAt: new Date().toISOString(), exportedBy: user.username };
   data.companies = await tx.select().from(s.companies);
   data.currencies = await tx.select().from(s.currencies);
   data.users = await tx.select({ id: s.users.id, username: s.users.username, fullName: s.users.fullName, role: s.users.role, active: s.users.active }).from(s.users);
@@ -55,6 +55,8 @@ async function handleGET(_req: Request, ctx: { params: Promise<{ tenant: string 
   data.recoverySchedules=await tx.select().from(s.recoverySchedules);
   data.recoverySheets=await tx.select().from(s.recoverySheets);
   data.recoveryEntries=await tx.select().from(s.recoveryEntries);
+  data.importReferences=await tx.select().from(s.importReferences);
+  data.tenantLifecycle=await tx.select({tenantSlug:s.tenantLifecycle.tenantSlug,mode:s.tenantLifecycle.mode,createdAt:s.tenantLifecycle.createdAt,activatedAt:s.tenantLifecycle.activatedAt}).from(s.tenantLifecycle);
   data.attachments=await tx.select({id:s.attachments.id,companyId:s.attachments.companyId,branchId:s.attachments.branchId,mime:s.attachments.mime,size:s.attachments.size}).from(s.attachments);
   return data;
   }, {isolationLevel:"repeatable read",accessMode:"read only"});

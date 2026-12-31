@@ -30,3 +30,18 @@ export async function readAttachment(tenant:string,user:SessionUser,id:string):P
  }catch{ return new Response("File unavailable",{status:404});}
  return new Response("Not found",{status:404});
 }
+
+/** Delete only verified object names from the one reset tenant, never arbitrary paths. */
+export async function removeDemoObjects(tenant:string,objects:Array<{id:string;storageKey:string;storageBackend:string}>) {
+  const remaining:typeof objects=[];
+  for(const obj of objects){
+    const {id,storageBackend,storageKey}=obj;
+    if(!/^[a-f0-9]{32}\.[a-z0-9]+$/.test(id)||id!==basename(id)||
+       storageKey!==(storageBackend==="blob"?`erp/${normalizeSlug(tenant)}/${id}`:id)||!["blob","local"].includes(storageBackend)){remaining.push(obj);continue;}
+    try{
+      if(storageBackend==="blob")await del(storageKey);
+      else await unlink(join(uploadDirectoryForTenant(normalizeSlug(tenant)),id));
+    }catch(e){if((e as {code?:string})?.code!=="ENOENT")remaining.push(obj);}
+  }
+  return remaining;
+}

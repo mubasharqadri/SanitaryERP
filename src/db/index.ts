@@ -26,6 +26,13 @@ import { resolveTenantDatabaseUrl } from "@/lib/tenant-catalog";
 type DbInstance = NodePgDatabase<Record<string, never>>;
 
 const tenantContext = new AsyncLocalStorage<{ tenant: string }>();
+const executorContext = new AsyncLocalStorage<{ tenant:string; executor:DbExecutor }>();
+/** Bind all nested queries (including normal posting transactions/savepoints) to one tenant write fence. */
+export function runDbExecutorContext<T>(executor:DbExecutor, callback:()=>T):T {
+  return executorContext.run({tenant:getCurrentTenantSlug(),executor},callback);
+}
+export function isDbExecutorBound():boolean {return executorContext.getStore()?.tenant===getCurrentTenantSlug();}
+
 
 export function runTenantContext<T>(tenant: string, callback: () => T): T { return tenantContext.run({ tenant }, callback); }
 
@@ -65,7 +72,7 @@ export function getTenantDb(slug: string): DbInstance {
   const connectionString = resolveTenantDatabaseUrl(slug);
   if (!connectionString) {
     throw new Error(
-      `No database is configured for tenant "${slug}". Set TENANT_${slug.toUpperCase()}_DATABASE_URL in the environment.`,
+      `No database is configured for tenant "${slug}". Set TENANT_${slug.toUpperCase().replaceAll("-", "_")}_DATABASE_URL in the environment.`,
     );
   }
   const pool = new Pool({
@@ -83,7 +90,10 @@ export function getTenantDb(slug: string): DbInstance {
 
 /** Drizzle instance for the tenant bound to the current request. */
 export function getDb(): DbInstance {
-  return getTenantDb(getCurrentTenantSlug());
+  const slug=getCurrentTenantSlug();
+  const bound=executorContext.getStore();
+  if(bound && bound.tenant!==slug)throw new Error("Cross-tenant transaction denied");
+  return (bound?.executor ?? getTenantDb(slug)) as DbInstance;
 }
 
 /**
