@@ -1,11 +1,13 @@
 "use client";
 import { useMemo, useState } from "react";
-import { api, useApi, PageHead, Btn, inputCls, SearchInput, Table, Badge, useToast } from "@/components/erp";
+import { api, useApi, PageHead, Btn, inputCls, SearchInput, Table, Badge, useToast, useTenantSlug } from "@/components/erp";
 
 export type LookupType = "brands" | "categories" | "colors" | "units" | "sizes" | "designs";
 type Row = { id: number; name: string; nameUrdu: string | null; active: boolean; sortOrder: number; itemCount: number };
 
 export function LookupPage({ type, title, icon, urdu, hint }: { type: LookupType; title: string; icon: string; urdu: string; hint: string }) {
+  const tenant = useTenantSlug();
+  const { data: transfer } = useApi<{ canUploadLookups: boolean; canDownload: boolean }>("/api/import?action=rights");
   const { data, loading, reload } = useApi<{ rows: Row[] }>(`/api/lookups?type=${type}`);
   const rows = useMemo(() => data?.rows ?? [], [data]);
   const [q, setQ] = useState("");
@@ -60,7 +62,11 @@ export function LookupPage({ type, title, icon, urdu, hint }: { type: LookupType
     <div>
       <PageHead title={`${icon} ${title}`}
         sub={`${urdu} — یہ لسٹ Items کے فارم میں dropdowns میں آتی ہے۔ ${hint}`}
-        actions={<Btn onClick={() => document.getElementById("lk-newname")?.focus()}>+ نیا شامل کریں</Btn>} />
+        actions={<>
+          {transfer?.canUploadLookups && <a className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold" href={`/${tenant}/settings/data-upload?entity=${type}`}>⬆️ Bulk Upload</a>}
+          {transfer?.canDownload && <a className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold" href={`/${tenant}/api/import?action=template&entity=${type}&format=xlsx`}>⬇️ Excel Template</a>}
+          <Btn onClick={() => document.getElementById("lk-newname")?.focus()}>+ نیا شامل کریں</Btn>
+        </>} />
 
       <div className="mb-3 grid grid-cols-3 gap-3">
         {([[`${title} (کل)`, rows.length], ["Active (فعال)", activeCount], ["Linked Items (منسلک آئٹمز)", linkedItems]] as const).map(([label, val]) => (
