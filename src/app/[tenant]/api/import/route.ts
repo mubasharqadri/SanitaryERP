@@ -2,8 +2,10 @@ import { POST as saveDocument } from "@/app/[tenant]/api/documents/route";
 import { POST as savePayment } from "@/app/[tenant]/api/payments/route";
 import { POST as saveVoucher } from "@/app/[tenant]/api/vouchers/route";
 import { importFingerprint, runImportPosting } from "@/lib/import-posting";
-import { csvRows, importRows, financialGroups, isFinancialImport, importDecimal, validateImportDate, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GROUPS, MAX_IMPORT_ROWS } from "@/lib/bulk-import";
-import { LOOKUP_IMPORT_TEMPLATES, LOOKUP_IMPORT_HEADERS, isLookupImportEntity, parseLookupImport } from "@/lib/lookup-import";
+import { csvRows, inspectImportRows, decodeImportFile, assessImportRows, isFinancialImport, importDecimal, validateImportDate, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GROUPS, MAX_IMPORT_ROWS } from "@/lib/bulk-import";
+import { isLookupImportEntity, parseLookupImport } from "@/lib/lookup-import";
+import { TEMPLATES, validateImportHeaders, masterImportRowError, financialImportRowError } from "@/lib/import-templates";
+import { masterImportError } from "@/lib/import-errors";
 import { insertLookupImport } from "@/lib/lookup-import-db";
 import { lookupTemplateXlsx } from "@/lib/lookup-template";
 import { validateVoucherLines } from "@/lib/financial-validation";
@@ -26,81 +28,6 @@ import { resolveWriteScope, scopedWhere, type ScopedUser } from "@/lib/scope";
    Rights are enforced per user through permissions.can_upload / can_download.
    ===================================================================== */
 
-export const TEMPLATES: Record<string, { headers: string[]; sample: string[] }> = {
-  item: {
-    headers: ["warehouseCode","code", "barcode", "name", "category", "brand", "model", "unit", "size", "color", "design", "origin", "costPrice", "salePrice", "reorderLevel", "openingStock", "hsCode", "taxClass", "taxRate", "featured", "active", "pictures", "documents"],
-    sample: ["WH-01","SAN-100", "100100", "Commode Deluxe Pro", "Sanitary Ware", "PakCeram", "OP-300", "PCS", '26"x14"', "White", "Modern", "Local", "15000", "19500", "5", "20", "6910.1000", "standard", "18", "true", "true", "/uploads/a.jpg,/uploads/b.jpg", ""],
-  },
-  salesman: {
-    headers: ["name", "phone", "area", "commissionRate", "active", "pictures", "documents"],
-    sample: ["EXAMPLE_SALESMAN", "03XX-XXXXXXX", "Gujranwala", "2.5", "true", "/uploads/face.jpg,/uploads/cnic-front.jpg,/uploads/cnic-back.jpg", "/uploads/resume.pdf"],
-  },
-  customer: {
-    headers: ["name", "cnic", "ntn", "strn", "phone", "mobile", "email", "area", "city", "province", "filerStatus", "salesTaxRegistered", "openingBalance", "creditLimit", "pictures", "documents"],
-    sample: ["EXAMPLE_CUSTOMER", "XXXXX-XXXXXXX-X", "XXXXXXX-X", "STRN_FORMAT", "0XX-XXXXXXX", "03XX-XXXXXXX", "name@example.invalid", "Model Town", "Gujranwala", "Punjab", "filer", "true", "50000", "400000", "/uploads/contact.jpg", "/uploads/ntn.pdf"],
-  },
-  vendor: {
-    headers: ["name", "cnic", "ntn", "strn", "phone", "mobile", "email", "area", "city", "province", "filerStatus", "salesTaxRegistered", "openingBalance", "creditLimit", "pictures", "documents"],
-    sample: ["EXAMPLE_VENDOR", "", "XXXXXXX-X", "STRN_FORMAT", "0XX-XXXXXXX", "03XX-XXXXXXX", "vendor@example.invalid", "SITE", "Karachi", "Sindh", "filer", "true", "0", "1000000", "", ""],
-  },
-  account: {
-    headers: ["code", "name", "type", "openingDebit", "openingCredit", "prevYearDebit", "prevYearCredit", "active"],
-    sample: ["5700", "Marketing Expense", "Expense", "0", "0", "0", "0", "true"],
-  },
-  voucher: {
-    headers: ["externalRef","voucherNo","voucherType", "date", "narration", "accountCode", "debit", "credit", "linePartyName", "linePartyType", "analyticalDistribution"],
-    sample: ["EXAMPLE-JV-01","JV-2026-01-0001","JV", "2026-01-15", "Being office rent", "5400", "50000", "0", "", "", "Showroom: 100%"],
-  },
-  receipt: {
-    headers:["externalRef","sourceVoucherNo","date","partyName","kind","method","amount","earlyDiscount","discount","chequeNo","chequeDate","narration","promiseDate","promiseAmount","promiseNote"],
-    sample:["EXAMPLE-RCPT-01","CRV-2026-01-0001","2026-01-15","EXAMPLE_CUSTOMER","receipt","cash","5000","0","100","","","Old system receipt","","",""],
-  },
-  payment: {
-    headers:["externalRef","sourceVoucherNo","date","partyName","kind","method","amount","earlyDiscount","discount","chequeNo","chequeDate","narration","promiseDate","promiseAmount","promiseNote"],
-    sample:["EXAMPLE-PAY-01","CPV-2026-01-0001","2026-01-15","EXAMPLE_VENDOR","payment","cash","7500","0","100","","","Old system payment","","",""],
-  },
-  sinv: {
-    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "aitSection", "buyerFilerStatus", "paymentMode", "paidAmount", "transportCharges", "laborCharges", "documents"],
-    sample: ["EXAMPLE-01", "SINV", "2026-01-20", "EXAMPLE_CUSTOMER", "SAN-001", "5", "18500", "0", "18", "goods", "filer", "credit", "0", "1500", "500", ""],
-  },
-  sret: {
-    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "returnCondition", "linkedDocNo", "paymentMode", "documents"],
-    sample: ["EXAMPLE-01", "SRET", "2026-01-25", "EXAMPLE_CUSTOMER", "SAN-001", "2", "18500", "damaged", "INV-2026-01-0001", "credit", ""],
-  },
-  pinv: {
-    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "aitSection", "paymentMode", "paidAmount", "documents"],
-    sample: ["EXAMPLE-01", "PINV", "2026-01-05", "EXAMPLE_VENDOR", "SAN-001", "50", "14500", "0", "18", "goods", "credit", "0", ""],
-  },
-  pret: {
-    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "returnCondition", "linkedDocNo", "paymentMode", "documents"],
-    sample: ["EXAMPLE-01", "PRET", "2026-01-08", "EXAMPLE_VENDOR", "SAN-001", "3", "14500", "broken", "PINV-2026-01-0001", "credit", ""],
-  },
-  so: {
-    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "documents"],
-    sample: ["EXAMPLE-01", "SO", "2026-01-10", "EXAMPLE_CUSTOMER", "TIL-001", "200", "2890", "2", "18", ""],
-  },
-  po: {
-    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "salesTaxRate", "documents"],
-    sample: ["EXAMPLE-01", "PO", "2026-01-04", "EXAMPLE_VENDOR", "BRS-001", "100", "1150", "0", "18", ""],
-  },
-  quot: {
-    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "discountPct", "validUntil", "documents"],
-    sample: ["EXAMPLE-01", "QUOT", "2026-01-03", "EXAMPLE_CUSTOMER", "BRS-003", "4", "22800", "5", "2026-02-28", ""],
-  },
-  adj: {
-    headers: ["externalRef", "docType", "date", "partyName", "itemCode", "qty", "rate", "notes", "documents"],
-    sample: ["EXAMPLE-01", "ADJ", "2026-01-30", "", "ACC-001", "10", "320", "Physical count adjustment", ""],
-  },
-};
-
-for (const [entity, template] of Object.entries(LOOKUP_IMPORT_TEMPLATES)) {
-  TEMPLATES[entity] = { headers: [...LOOKUP_IMPORT_HEADERS], sample: [...template.sample] };
-}
-for(const entity of ["sinv","sret","pinv","pret","so","po","quot","adj"]){
-  TEMPLATES[entity].headers.push("warehouseCode","itemType","aitRate","notes");
-  TEMPLATES[entity].sample.push("WH-01","goods","","");
-  if(entity==="adj"){TEMPLATES[entity].headers.pop();TEMPLATES[entity].sample.pop();TEMPLATES[entity].headers.push("adjDirection");TEMPLATES[entity].sample.push("in");}
-}
 async function transferRights(user:{id:number;role:string}) {
   if(user.role==="admin")return {canUpload:true,canDownload:true};
   const p=(await db.select({up:permissions.canUpload,down:permissions.canDownload}).from(permissions).where(and(eq(permissions.userId,user.id),eq(permissions.menuKey,"data_upload"))).limit(1))[0];
@@ -184,13 +111,13 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   const file = form.get("file") as unknown as File | null;
   if (!(file instanceof File)) return NextResponse.json({ error: "Choose a CSV file first" }, { status: 400 });
   if(file.size>MAX_IMPORT_FILE_BYTES)return NextResponse.json({error:"Import chunk exceeds 2 MiB. Split the CSV into batches."},{status:413});
-  if(!/\.csv$/i.test(file.name))return NextResponse.json({error:"Save your Excel workbook as UTF-8 CSV before uploading."},{status:400});
+  if(!/\.(csv|tsv|txt)$/i.test(file.name))return NextResponse.json({error:"Save your Excel workbook as CSV UTF-8 or Unicode Text (TSV) before uploading."},{status:400});
   if (["item","salesman","customer","vendor","account","voucher"].includes(entity) && !(await permitted(user,({item:"items",salesman:"salesmen",customer:"customers",vendor:"vendors",account:"chart",voucher:"vouchers"} as Record<string,string>)[entity],"create")))return forbidden();
   if (!Object.hasOwn(TEMPLATES,entity)) return NextResponse.json({ error: `Unknown entity "${entity}"` }, { status: 400 });
 
   if (isLookupImportEntity(entity) && !(await permitted(user, "items", "edit"))) return forbidden();
-  let input:ReturnType<typeof importRows>;
-  try{input=importRows(await file.text());if(input.rows.length>MAX_IMPORT_ROWS)throw new Error("Too many rows in one chunk; use the bulk upload screen to batch the file.");}
+  let input:ReturnType<typeof inspectImportRows>;
+  try{input=validateImportHeaders(inspectImportRows(await decodeImportFile(file)),entity);if(input.rows.length>MAX_IMPORT_ROWS)throw new Error("Too many rows in one chunk; use the bulk upload screen to batch the file.");}
   catch(e){return NextResponse.json({error:e instanceof Error?e.message:"Invalid CSV"},{status:400});}
   if (isLookupImportEntity(entity)) {
     let rows: ReturnType<typeof parseLookupImport>;
@@ -203,12 +130,14 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       }, tx);
       return result;
     });
-    return NextResponse.json({ ok: true, ...result });
+    return NextResponse.json({ ok: true, ...result, results: result.results.map(row => ({ ...row, rowNos: [Number(row.sourceNo)] })) });
   }
   const dataRows=input.rows.map(r=>r.cells);
   const col=(r:string[],name:string)=>input.get({cells:r},name);
 
   const errors: string[] = [];
+  type ResultRow = { externalRef: string; sourceNo?: string; localNo?: string; rowNos: number[]; status: "imported" | "duplicate" | "failed" | "blocked"; message?: string };
+  const results: ResultRow[] = [];
   const masterDecimal=(r:string[],name:string, scale=2)=>importDecimal(col(r,name),name,{scale,optional:true});
   const masterWarehouses=entity==="item"?await db.select({id:warehouses.id,code:warehouses.code}).from(warehouses).where(and(eq(warehouses.companyId,writeScope.companyId),eq(warehouses.branchId,writeScope.branchId),eq(warehouses.active,true))):[];
   let ok = 0;
@@ -218,80 +147,89 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
     for (let n = 0; n < dataRows.length; n++) {
       const r = dataRows[n];
       const rowNo = input.rows[n].rowNo;
+      const label = col(r, "code") || col(r, "name") || "(missing reference)";
+      let successMessage: string | undefined;
       try {
-        if (entity === "item") {
-          const code = col(r, "code");
-          if (!code) throw new Error("code required");
-          const opening=masterDecimal(r,"openingStock");const whCode=col(r,"warehouseCode");const home=whCode?masterWarehouses.find(w=>w.code===whCode):masterWarehouses.length===1?masterWarehouses[0]:undefined;
-          if(whCode&&!home)throw new Error("Warehouse not found in current branch");
-          const itemScope = scopedWhere(scopedUser, items.companyId, items.branchId, { allowCompanyWide: true });
-          const exists = await db.select().from(items).where(and(eq(items.code, code), itemScope)).limit(1);
-          const vals = {
-            code, barcode: col(r, "barcode") || null, name: col(r, "name") || code,
-            category: col(r, "category") || "General", brand: col(r, "brand") || null,
-            model: col(r, "model") || null, unit: col(r, "unit") || "PCS",
-            size: col(r, "size") || null, color: col(r, "color") || null,
-            design: col(r, "design") || null, origin: col(r, "origin") === "Imported" ? "Imported" : "Local",
-            costPrice: String(masterDecimal(r,"costPrice")), salePrice: String(masterDecimal(r,"salePrice")),
-            reorderLevel: String(masterDecimal(r,"reorderLevel")), openingStock: String(opening),
-            hsCode: col(r, "hsCode") || null, taxClass: col(r, "taxClass") || "standard",
-            taxRate: String(col(r,"taxRate")===""?18:importDecimal(col(r,"taxRate"),"Tax rate",{scale:3,max:100})),
-            featured: /^(true|1|yes)$/i.test(col(r, "featured")),
-            pictures: col(r, "pictures") || null, documents: col(r, "documents") || null,
-            active: !/^(false|0|no)$/i.test(col(r, "active")),
-          };
-          if (exists[0]) {
-            if(!(await permitted(user,"items","edit")))throw new Error("Updating an existing item requires Edit permission");
-            // Opening quantities belong to the original warehouse; never reset or relocate historical stock via master import.
-            if(col(r,"openingStock")&&opening!==num(exists[0].openingStock))throw new Error("Existing opening stock cannot be changed by bulk import; use Stock Adjustment");
-            if(whCode&&home?.id!==exists[0].warehouseId)throw new Error("Existing warehouse cannot be changed by bulk import; review stock first");
-            const {openingStock:ignoredOpening,...updates}=vals;void ignoredOpening;
-            await db.update(items).set(updates).where(and(eq(items.id, exists[0].id), itemScope));
+        const validation = input.rows[n].error || masterImportRowError(input, input.rows[n], entity);
+        if (validation) throw new Error(validation);
+        await db.transaction(async tx => {
+          if (entity === "item") {
+            const code = col(r, "code");
+            if (!code) throw new Error("code required");
+            const opening=masterDecimal(r,"openingStock");const whCode=col(r,"warehouseCode");const home=whCode?masterWarehouses.find(w=>w.code===whCode):masterWarehouses.length===1?masterWarehouses[0]:undefined;
+            if(whCode&&!home)throw new Error("Warehouse not found in current branch");
+            const itemScope = scopedWhere(scopedUser, items.companyId, items.branchId, { allowCompanyWide: true });
+            const exists = await tx.select().from(items).where(and(eq(items.code, code), itemScope)).limit(1);
+            const vals = {
+              code, barcode: col(r, "barcode") || null, name: col(r, "name") || code,
+              category: col(r, "category") || "General", brand: col(r, "brand") || null,
+              model: col(r, "model") || null, unit: col(r, "unit") || "PCS",
+              size: col(r, "size") || null, color: col(r, "color") || null,
+              design: col(r, "design") || null, origin: col(r, "origin") === "Imported" ? "Imported" : "Local",
+              costPrice: String(masterDecimal(r,"costPrice")), salePrice: String(masterDecimal(r,"salePrice")),
+              reorderLevel: String(masterDecimal(r,"reorderLevel")), openingStock: String(opening),
+              hsCode: col(r, "hsCode") || null, taxClass: col(r, "taxClass") || "standard",
+              taxRate: String(col(r,"taxRate")===""?18:importDecimal(col(r,"taxRate"),"Tax rate",{scale:3,max:100})),
+              featured: /^(true|1|yes)$/i.test(col(r, "featured")),
+              pictures: col(r, "pictures") || null, documents: col(r, "documents") || null,
+              active: !/^(false|0|no)$/i.test(col(r, "active")),
+            };
+            if (exists[0]) {
+              if(!(await permitted(user,"items","edit")))throw new Error("Updating an existing item requires Edit permission");
+              // Opening quantities belong to the original warehouse; never reset or relocate historical stock via master import.
+              if(col(r,"openingStock")&&opening!==num(exists[0].openingStock))throw new Error("Existing opening stock cannot be changed by bulk import; use Stock Adjustment");
+              if(whCode&&home?.id!==exists[0].warehouseId)throw new Error("Existing warehouse cannot be changed by bulk import; review stock first");
+              const {openingStock:ignoredOpening,...updates}=vals;void ignoredOpening;
+              await tx.update(items).set(updates).where(and(eq(items.id, exists[0].id), itemScope));
+              successMessage = "Existing item updated";
+            } else {
+              if(opening>0&&!home)throw new Error("warehouseCode is required for opening stock");
+              await tx.insert(items).values({ ...vals, warehouseId:home?.id??null, companyId: writeScope.companyId, branchId: writeScope.branchId });
+            }
+          } else if (entity === "salesman") {
+            await tx.insert(salesmen).values({
+              name: col(r, "name") || (()=>{throw new Error("Salesman name required")})(), phone: col(r, "phone") || null,
+              area: col(r, "area") || null, commissionRate: String(masterDecimal(r,"commissionRate",3)),
+              active: !/^(false|0|no)$/i.test(col(r, "active")),
+              pictures: col(r, "pictures") || null, documents: col(r, "documents") || null,
+              companyId: writeScope.companyId, branchId: writeScope.branchId,
+            } as never);
+          } else if (entity === "customer" || entity === "vendor") {
+            await tx.insert(parties).values({
+              type: entity, name: col(r, "name") || (()=>{throw new Error("Party name required")})(),
+              cnic: col(r, "cnic") || null, ntn: col(r, "ntn") || null, strn: col(r, "strn") || null,
+              phone: col(r, "phone") || null, mobile: col(r, "mobile") || null, email: col(r, "email") || null,
+              area: col(r, "area") || null, city: col(r, "city") || null, province: col(r, "province") || null,
+              filerStatus: col(r, "filerStatus") || "filer",
+              salesTaxRegistered: /^(true|1|yes)$/i.test(col(r, "salesTaxRegistered")),
+              openingBalance: String(masterDecimal(r,"openingBalance")),
+              creditLimit: String(masterDecimal(r,"creditLimit")),
+              contactPic: col(r, "pictures") || null, documents: col(r, "documents") || null,
+              companyId: writeScope.companyId, branchId: writeScope.branchId,
+            });
           } else {
-            if(opening>0&&!home)throw new Error("warehouseCode is required for opening stock");
-            await db.insert(items).values({ ...vals, warehouseId:home?.id??null, companyId: writeScope.companyId, branchId: writeScope.branchId });
+            await tx.insert(accounts).values({
+              code: col(r, "code"), name: col(r, "name") || col(r, "code"),
+              type: col(r, "type") || "Expense",
+              openingDebit: String(masterDecimal(r,"openingDebit")),
+              openingCredit: String(masterDecimal(r,"openingCredit")),
+              prevYearDebit: String(masterDecimal(r,"prevYearDebit")),
+              prevYearCredit: String(masterDecimal(r,"prevYearCredit")),
+              active: !/^(false|0|no)$/i.test(col(r, "active")),
+              companyId: writeScope.companyId, branchId: writeScope.branchId,
+            });
           }
-        } else if (entity === "salesman") {
-          await db.insert(salesmen).values({
-            name: col(r, "name") || (()=>{throw new Error("Salesman name required")})(), phone: col(r, "phone") || null,
-            area: col(r, "area") || null, commissionRate: String(masterDecimal(r,"commissionRate",3)),
-            active: !/^(false|0|no)$/i.test(col(r, "active")),
-            pictures: col(r, "pictures") || null, documents: col(r, "documents") || null,
-            companyId: writeScope.companyId, branchId: writeScope.branchId,
-          } as never);
-        } else if (entity === "customer" || entity === "vendor") {
-          await db.insert(parties).values({
-            type: entity, name: col(r, "name") || (()=>{throw new Error("Party name required")})(),
-            cnic: col(r, "cnic") || null, ntn: col(r, "ntn") || null, strn: col(r, "strn") || null,
-            phone: col(r, "phone") || null, mobile: col(r, "mobile") || null, email: col(r, "email") || null,
-            area: col(r, "area") || null, city: col(r, "city") || null, province: col(r, "province") || null,
-            filerStatus: col(r, "filerStatus") || "filer",
-            salesTaxRegistered: /^(true|1|yes)$/i.test(col(r, "salesTaxRegistered")),
-            openingBalance: String(masterDecimal(r,"openingBalance")),
-            creditLimit: String(masterDecimal(r,"creditLimit")),
-            contactPic: col(r, "pictures") || null, documents: col(r, "documents") || null,
-            companyId: writeScope.companyId, branchId: writeScope.branchId,
-          });
-        } else {
-          await db.insert(accounts).values({
-            code: col(r, "code"), name: col(r, "name") || col(r, "code"),
-            type: col(r, "type") || "Expense",
-            openingDebit: String(masterDecimal(r,"openingDebit")),
-            openingCredit: String(masterDecimal(r,"openingCredit")),
-            prevYearDebit: String(masterDecimal(r,"prevYearDebit")),
-            prevYearCredit: String(masterDecimal(r,"prevYearCredit")),
-            active: !/^(false|0|no)$/i.test(col(r, "active")),
-            companyId: writeScope.companyId, branchId: writeScope.branchId,
-          });
-        }
+        });
         ok++;
+        results.push({ externalRef: label, sourceNo: String(rowNo), rowNos: [rowNo], status: "imported", message: successMessage });
       } catch (e) {
-        const message=e instanceof Error?e.message:"Row rejected";
-        errors.push(`Row ${rowNo}: ${/failed query|params:|insert into|update .* set/i.test(message)?"Invalid or conflicting master record":message}`);
+        const safe = masterImportError(e,entity);
+        errors.push(`Row ${rowNo}: ${safe}`);
+        results.push({ externalRef: label, sourceNo: String(rowNo), rowNos: [rowNo], status: "failed", message: safe });
       }
     }
     await audit(user.id, user.username, "import", entity, "bulk", { rows: ok, failed: errors.length });
-    return NextResponse.json({ ok: true, imported: ok, failed: errors.length, errors: errors.slice(0, 15) });
+    return NextResponse.json({ ok: true, imported: ok, duplicate: 0, failed: errors.length, errors, results });
   }
 
   /* Each financial group is posted by the same transaction pipeline as interactive entry. */
@@ -299,9 +237,32 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   const docType=entity.toUpperCase();
   const permission=entity==="voucher"?"vouchers":entity==="receipt"?"customer_receipts":entity==="payment"?"vendor_payments":documentPermission(docType);
   if(!(await permitted(user,permission,"create")))return forbidden();
-  let groups:ReturnType<typeof financialGroups>;
-  try{groups=financialGroups(input,entity);if(groups.size>MAX_IMPORT_GROUPS)throw new Error("Use the bulk upload screen to batch more than "+MAX_IMPORT_GROUPS+" transactions.");}
-  catch(e){return NextResponse.json({error:e instanceof Error?e.message:"Invalid groups"},{status:400});}
+  const fieldErrors = new Map<number, string>();
+  for (const row of input.rows) { const error = financialImportRowError(input, row, entity); if (error) fieldErrors.set(row.rowNo, error); }
+  const assessment = assessImportRows(input, entity, fieldErrors);
+  if (assessment.financialBlocked) {
+    return NextResponse.json({
+      error: "No transaction was posted. Fix the malformed or unidentified rows before retrying; partial financial groups cannot be imported.",
+      imported: 0, duplicate: 0, failed: assessment.failures.size,
+      results: input.rows.map(row => ({
+        externalRef: input.get(row, "externalRef"), rowNos: [row.rowNo],
+        status: assessment.failures.has(row.rowNo) ? "failed" : "blocked",
+        message: assessment.failures.get(row.rowNo) || "Not posted because another row may belong to this transaction.",
+      })),
+    }, { status: 400 });
+  }
+  const groups = new Map(assessment.groups.map(group => [input.get(group[0], "externalRef").toUpperCase(), group]));
+  if (groups.size > MAX_IMPORT_GROUPS) return NextResponse.json({error:"Use the bulk upload screen to batch more than "+MAX_IMPORT_GROUPS+" transactions."},{status:400});
+  const invalidGroups = new Map<string, number[]>();
+  for (const row of input.rows) if (assessment.failures.has(row.rowNo)) {
+    const ref = input.get(row, "externalRef").toUpperCase();
+    const numbers = invalidGroups.get(ref) ?? []; numbers.push(row.rowNo); invalidGroups.set(ref, numbers);
+  }
+  for (const [externalRef, rowNos] of invalidGroups) {
+    const message = assessment.failures.get(rowNos[0])!;
+    errors.push("Reference " + externalRef + " (row " + rowNos.join(", ") + "): " + message);
+    results.push({externalRef, rowNos, status:"failed", message});
+  }
   const scopeParty=scopedWhere(scopedUser,parties.companyId,parties.branchId,{allowCompanyWide:true});
   const scopeItem=scopedWhere(scopedUser,items.companyId,items.branchId,{allowCompanyWide:true});
   const scopeWh=scopedWhere(scopedUser,warehouses.companyId,warehouses.branchId,{branchOperational:true});
@@ -321,10 +282,9 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   const partyId=(name:string,type:string)=>unique(partyRows.filter(p=>p.name===name&&p.type===type),type+" "+name).id;
   const money=(r:string[],key:string,positive=false)=>importDecimal(col(r,key),key,{positive,optional:!positive});
   const rate=(r:string[],key:string)=>col(r,key)===""?undefined:importDecimal(col(r,key),key,{scale:3,max:100});
-  const results:Array<{externalRef:string;sourceNo?:string;localNo?:string;status:"imported"|"duplicate"|"failed";message?:string}>=[];
   let duplicate=0;
   for (const [externalRef, group] of groups) {
-    const rows=group.map(r=>r.cells),first=rows[0];
+    const rows=group.map(r=>r.cells),first=rows[0],rowNos=group.map(r=>r.rowNo);
     const sourceNo=col(first,entity==="voucher"?"voucherNo":"sourceVoucherNo")||undefined;
     try {
       if(sourceNo&&sourceNo.length>120)throw new Error("Source voucher number is too long");
@@ -332,7 +292,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       const prior=(await db.select({fingerprint:importReferences.fingerprint,localNo:importReferences.localNo}).from(importReferences).where(and(eq(importReferences.companyId,writeScope.companyId),eq(importReferences.branchId,writeScope.branchId),eq(importReferences.entity,entity),eq(importReferences.externalRef,externalRef))).limit(1))[0];
       if(prior){
         if(prior.fingerprint!==fingerprint||!prior.localNo)throw new Error("External reference already exists with different data; review the original transaction.");
-        duplicate++;results.push({externalRef,sourceNo,localNo:prior.localNo,status:"duplicate"});continue;
+        duplicate++;results.push({externalRef,sourceNo,rowNos,localNo:prior.localNo,status:"duplicate",message:"Identical source transaction already posted"});continue;
       }
       const date=validateImportDate(col(first,"date"));
       let payload:unknown,handler=saveDocument;
@@ -393,15 +353,15 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       const headers=new Headers(req.headers);headers.delete("content-length");headers.set("content-type","application/json");
       const response=await runImportPosting({...writeScope,entity,externalRef,fingerprint,sourceNo,userId:user.id},()=>handler(new Request(req.url,{method:"POST",headers,body:JSON.stringify(payload)}),ctx));
       const info=await response.json().catch(()=>({}));
-      if(!response.ok){if(info.duplicate&&info.localNo){duplicate++;results.push({externalRef,sourceNo,localNo:info.localNo,status:"duplicate"});continue;}throw new Error(info.error||"Transaction rejected");}
+      if(!response.ok){if(info.duplicate&&info.localNo){duplicate++;results.push({externalRef,sourceNo,rowNos,localNo:info.localNo,status:"duplicate",message:"Identical source transaction already posted"});continue;}throw new Error(info.error||"Transaction rejected");}
       const localNo=info.document?.docNo??info.voucher?.voucherNo;
       if(!localNo)throw new Error("Posting returned no local reference; check the import receipt before retrying.");
-      ok++;results.push({externalRef,sourceNo,localNo,status:"imported",message:sourceNo&&sourceNo!==localNo?"Source number mapped to a unique ERP number":undefined});
+      ok++;results.push({externalRef,sourceNo,rowNos,localNo,status:"imported",message:sourceNo&&sourceNo!==localNo?"Source number mapped to a unique ERP number":undefined});
     }catch(e){
       const msg=e instanceof Error?e.message:"Transaction failed";
       const safe=/failed query|params:|select .* from|insert into/i.test(msg)?"Transaction rejected; check values and configuration":msg;
       errors.push("Reference "+externalRef+" (row "+group[0].rowNo+"): "+safe);
-      results.push({externalRef,sourceNo,status:"failed",message:safe});
+      results.push({externalRef,sourceNo,rowNos,status:"failed",message:safe});
     }
   }
   await audit(user.id,user.username,"import","bulk-"+entity,"bulk",{imported:ok,duplicate,failed:errors.length,companyId:writeScope.companyId,branchId:writeScope.branchId});
