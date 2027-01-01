@@ -1,4 +1,4 @@
-import type { importRows } from "./bulk-import";
+import type { ImportInspection } from "./bulk-import";
 
 /** Stable entity names and examples shared by the upload screen and API. */
 export const LOOKUP_IMPORT_TEMPLATES = {
@@ -18,7 +18,7 @@ export type LookupImportRecord = { name: string; nameUrdu: string | null; active
 export type LookupImportRow = { rowNo: number; name: string; record?: LookupImportRecord; error?: string };
 
 /** Validate the file shape once, then report bad data row by row. */
-export function parseLookupImport(input: ReturnType<typeof importRows>): LookupImportRow[] {
+export function parseLookupImport(input: ImportInspection): LookupImportRow[] {
   const allowed = new Set<string>(["exampleRow", ...LOOKUP_IMPORT_HEADERS]);
   if (!input.headers.includes("name")) throw new Error("The name column is required. Download the correct template.");
   const unknown = input.headers.filter(h => !allowed.has(h));
@@ -28,7 +28,8 @@ export function parseLookupImport(input: ReturnType<typeof importRows>): LookupI
     const nameUrdu = input.get(r, "nameUrdu");
     const status = input.get(r, "active").toLowerCase();
     const order = input.get(r, "sortOrder");
-    let error: string | undefined;
+    let error: string | undefined = r.error;
+    if (error) return { rowNo: r.rowNo, name, error };
     if (!name || Array.from(name).length > 80) error = "name must contain 1–80 characters";
     else if (Array.from(nameUrdu).length > 200) error = "nameUrdu must contain at most 200 characters";
     else if (/[\u0000-\u001f\u007f]/.test(name + nameUrdu)) error = "Names must not contain control characters";

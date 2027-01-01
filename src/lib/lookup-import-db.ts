@@ -20,6 +20,7 @@ export async function insertLookupImport(tx: DbExecutor, key: LookupImportEntity
   const results: LookupResult[] = [];
   const errors: string[] = [];
   const pending = new Map<string, { row: LookupImportRow; record: NonNullable<LookupImportRow["record"]> }>();
+  const repeated: Array<{ norm: string; result: LookupResult }> = [];
   for (const row of rows) {
     if (!row.record) {
       errors.push("Row " + row.rowNo + ": " + row.error);
@@ -30,7 +31,9 @@ export async function insertLookupImport(tx: DbExecutor, key: LookupImportEntity
       if (id !== undefined) {
         results.push({ externalRef: row.name, sourceNo: String(row.rowNo), localNo: String(id), status: "duplicate", message: "Existing master preserved" });
       } else if (pending.has(norm)) {
-        results.push({ externalRef: row.name, sourceNo: String(row.rowNo), status: "duplicate", message: "Repeated name in this batch; first valid row used" });
+        const result: LookupResult = { externalRef: row.name, sourceNo: String(row.rowNo), status: "duplicate", message: "Repeated name in this batch; first valid record preserved" };
+        repeated.push({ norm, result });
+        results.push(result);
       } else {
         pending.set(norm, { row, record: row.record });
       }
@@ -46,6 +49,10 @@ export async function insertLookupImport(tx: DbExecutor, key: LookupImportEntity
     const id = insertedByName.get(normalized(record.name));
     results.push({ externalRef: row.name, sourceNo: String(row.rowNo), localNo: id === undefined ? undefined : String(id),
       status: id === undefined ? "duplicate" : "imported", message: id === undefined ? "Existing master preserved" : undefined });
+  }
+  for (const duplicate of repeated) {
+    const id = insertedByName.get(duplicate.norm) ?? known.get(duplicate.norm);
+    if (id !== undefined) duplicate.result.localNo = String(id);
   }
   results.sort((a, b) => Number(a.sourceNo) - Number(b.sourceNo));
   return { imported: results.filter(r => r.status === "imported").length, duplicate: results.filter(r => r.status === "duplicate").length, failed: errors.length, errors, results };
