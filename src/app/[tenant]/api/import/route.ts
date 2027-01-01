@@ -3,6 +3,9 @@ import { POST as savePayment } from "@/app/[tenant]/api/payments/route";
 import { POST as saveVoucher } from "@/app/[tenant]/api/vouchers/route";
 import { importFingerprint, runImportPosting } from "@/lib/import-posting";
 import { csvRows, importRows, financialGroups, isFinancialImport, importDecimal, validateImportDate, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GROUPS, MAX_IMPORT_ROWS } from "@/lib/bulk-import";
+import { LOOKUP_IMPORT_TEMPLATES, LOOKUP_IMPORT_HEADERS, isLookupImportEntity, parseLookupImport } from "@/lib/lookup-import";
+import { insertLookupImport } from "@/lib/lookup-import-db";
+import { lookupTemplateXlsx } from "@/lib/lookup-template";
 import { validateVoucherLines } from "@/lib/financial-validation";
 import { permitted, forbidden, documentPermission } from "@/lib/authorization";
 import { tenantRoute } from "@/lib/tenant";
@@ -90,6 +93,9 @@ export const TEMPLATES: Record<string, { headers: string[]; sample: string[] }> 
   },
 };
 
+for (const [entity, template] of Object.entries(LOOKUP_IMPORT_TEMPLATES)) {
+  TEMPLATES[entity] = { headers: [...LOOKUP_IMPORT_HEADERS], sample: [...template.sample] };
+}
 for(const entity of ["sinv","sret","pinv","pret","so","po","quot","adj"]){
   TEMPLATES[entity].headers.push("warehouseCode","itemType","aitRate","notes");
   TEMPLATES[entity].sample.push("WH-01","goods","","");
@@ -115,6 +121,7 @@ async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }
     return NextResponse.json({
       ...rights,
       isAdmin: user.role === "admin",
+      canUploadLookups: rights.canUpload && await permitted(user, "items", "edit"),
       entities: Object.keys(TEMPLATES),
     });
   }
@@ -124,11 +131,19 @@ async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }
       return NextResponse.json({ error: "You do not have download permission" }, { status: 403 });
     }
     if(!Object.hasOwn(TEMPLATES,entity))return NextResponse.json({error:"Unknown import entity"},{status:400});
+    if (url.searchParams.get("format") === "xlsx" && isLookupImportEntity(entity)) {
+      return new NextResponse(await lookupTemplateXlsx(entity), {
+        headers: {
+          "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "Content-Disposition": `attachment; filename="template_${entity}.xlsx"`,
+        },
+      });
+    }
     const t=TEMPLATES[entity];
     const examples=[["EXAMPLE",...t.sample]];
     if(entity==="voucher"){const debit=[...t.sample];debit[t.headers.indexOf("accountCode")]="1001";debit[t.headers.indexOf("debit")]="0";debit[t.headers.indexOf("credit")]="50000";examples.push(["EXAMPLE",...debit]);}
     const csv=csvRows([["exampleRow",...t.headers],...examples]);
-    return new NextResponse(csv, {
+    return new NextResponse(isLookupImportEntity(entity) ? "\uFEFF" + csv : csv, {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename="template_${entity}.csv"`,
@@ -173,9 +188,23 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   if (["item","salesman","customer","vendor","account","voucher"].includes(entity) && !(await permitted(user,({item:"items",salesman:"salesmen",customer:"customers",vendor:"vendors",account:"chart",voucher:"vouchers"} as Record<string,string>)[entity],"create")))return forbidden();
   if (!Object.hasOwn(TEMPLATES,entity)) return NextResponse.json({ error: `Unknown entity "${entity}"` }, { status: 400 });
 
+  if (isLookupImportEntity(entity) && !(await permitted(user, "items", "edit"))) return forbidden();
   let input:ReturnType<typeof importRows>;
   try{input=importRows(await file.text());if(input.rows.length>MAX_IMPORT_ROWS)throw new Error("Too many rows in one chunk; use the bulk upload screen to batch the file.");}
   catch(e){return NextResponse.json({error:e instanceof Error?e.message:"Invalid CSV"},{status:400});}
+  if (isLookupImportEntity(entity)) {
+    let rows: ReturnType<typeof parseLookupImport>;
+    try { rows = parseLookupImport(input); }
+    catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invalid template" }, { status: 400 }); }
+    const result = await db.transaction(async tx => {
+      const result = await insertLookupImport(tx, entity, writeScope.companyId, rows);
+      await audit(user.id, user.username, "import", entity, "bulk", {
+        companyId: writeScope.companyId, imported: result.imported, duplicate: result.duplicate, failed: result.failed,
+      }, tx);
+      return result;
+    });
+    return NextResponse.json({ ok: true, ...result });
+  }
   const dataRows=input.rows.map(r=>r.cells);
   const col=(r:string[],name:string)=>input.get({cells:r},name);
 
