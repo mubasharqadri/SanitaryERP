@@ -53,6 +53,7 @@ export default function PermissionsPage() {
           </Btn>
         </div>
       </div>
+      <p className="mb-3 text-xs text-slate-600">Sales and POS users with the normal posting rights can sell against insufficient stock (warning only). The negative_stock Edit right still controls excess stock-out adjustments and purchase returns.</p>
       <Table head={["Menu", "View", "Create", "Edit", "Delete", "Print", "Export", "Upload", "Download"]}>
         {keys.map((k) => {
           const p = map[k];

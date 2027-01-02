@@ -3,6 +3,7 @@ import { exportHtmlXlsx } from "@/lib/excel-export";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, Table, Badge, Modal, money, FbrStatusBadge, useToast, MultiFileUploader, SearchSelect, usePrintContext, type PrintContext, type SearchOption, withTenantFileName } from "@/components/erp";
 import { amountInWords } from "@/lib/utils";
+import { isAdvanceSale, requestedStock, stockShortage, shortageMessage } from "@/lib/stock-shortage";
 import { defaultAitSection, hasDocumentLineIdentity, requiresStockWarehouse } from "@/lib/document-validation";
 
 const num = (v: unknown) => (v === null || v === undefined || v === "" ? 0 : Number(v) || 0);
@@ -92,8 +93,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
   const [lines, setLines] = useState<DocLine[]>([]);
   // Original per-item quantities when editing (stock was already deducted for them)
   const [origQty, setOrigQty] = useState<Record<number, number>>({});
-  const { data: sess } = useApi<{ user: { role?: string } | null; permissions?: Record<string, { edit?: boolean }> }>("/api/auth");
-  const canExceedStock = sess?.user?.role === "admin" || !!sess?.permissions?.negative_stock?.edit;
+  const [origWarehouse, setOrigWarehouse] = useState<number | null>(null);
   const { msg, setMsg, toast } = useToast();
   const set = (k: string, v: string | number | boolean) => setH((x) => ({ ...x, [k]: v }));
 
@@ -150,7 +150,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
 
   function resetForm() {
     setEditId(null);
-    setOrigQty({});
+    setOrigQty({}); setOrigWarehouse(null);
     setH({ partyId: "", warehouseId: (whData?.rows[0]?.id ? String(whData.rows[0].id) : ""), salesmanId: "", date: new Date().toISOString().slice(0, 10), discountPct: 0, discountLumpsum: 0, salesTaxRate: "", taxExempt: false, chargeFurtherTax: true, aitSection: "", aitRateOverride: "", buyerFilerStatus: "", transportCharges: 0, laborCharges: 0, paidAmount: 0, paymentMode: "credit", validUntil: "", notes: "", documents: "", linkedInvoiceId: "", walkinName: "", walkinContact: "", walkinPhone: "", walkinAddress: "", walkinCity: "", biltyNo: "", biltyDate: "", driverName: "", driverPhone: "" });
     setLines([blankLine()]);
     setShow(true);
@@ -222,7 +222,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
         aitSection: (l as unknown as { aitSection?: string }).aitSection ?? "",
         aitRate: (l as unknown as { aitRate?: string | number }).aitRate ?? "",
       })));
-      { const oq: Record<number, number> = {}; for (const l of res.lines) if (l.itemId) oq[l.itemId] = (oq[l.itemId] ?? 0) + Number(l.qty || 0); setOrigQty(oq); }
+      { const oq: Record<number, number> = {}; for (const l of res.lines) if (l.itemId && l.itemType !== "services") oq[l.itemId] = (oq[l.itemId] ?? 0) + Number(l.qty || 0); setOrigQty(oq); setOrigWarehouse(res.document.warehouseId); }
       setShow(true);
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Load failed")); }
   }
@@ -258,7 +258,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     try {
       const isEdit = editId !== null;
       const endpoint = "/api/documents" + (isEdit ? `?id=${editId}` : "");
-      const res = await api<{ document: Doc; netPayable?: number; fbr?: { ok: boolean; fbrInvoiceNo?: string; errors?: string[] } }>(endpoint, {
+      const res = await api<{ document: Doc; netPayable?: number; stockWarnings?: string[]; fbr?: { ok: boolean; fbrInvoiceNo?: string; errors?: string[] } }>(endpoint, {
         method: isEdit ? "PUT" : "POST",
         body: JSON.stringify({
           id: editId,
@@ -282,7 +282,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
           })),
         }),
       });
-      setShow(false); setLines([]); reload();
+      setShow(false); setLines([]); reload(); reloadItems(); reloadWhStock();
       // Stay right here: show the saved document's print view immediately
       // (Print / PDF / Next-Previous / + New buttons — no list round-trip).
       if (res.document?.id) {
@@ -291,6 +291,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       let m = `${isEdit ? "Updated" : "Saved"} ${res.document?.docNo ?? "Document"} ✓ Net payable Rs ${money(res.netPayable ?? netPayable)}`;
       if (blankDropped) m += ` · ${blankDropped} empty row(s) skipped`;
       if (res.fbr) m += res.fbr.ok ? ` · 📡 FBR ${res.fbr.fbrInvoiceNo} ✓` : ` · 📡 FBR failed: ${(res.fbr.errors ?? []).join("; ")}`;
+      if (res.stockWarnings?.length) m += " · ⚠ " + res.stockWarnings.join("; ");
       setMsg(m);
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Save failed")); }
   }
@@ -306,7 +307,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     finally { setSyncing(null); }
   }
 
-  type ConvRow = { lineId: number; description: string; ordered: number; delivered: number; remaining: number; qty: number; rate: number };
+  type ConvRow = { itemId?: number | null; itemType?: string; lineId: number; description: string; ordered: number; delivered: number; remaining: number; qty: number; rate: number };
   const [convDoc, setConvDoc] = useState<Doc | null>(null);
   const [convRows, setConvRows] = useState<ConvRow[]>([]);
   const [convBusy, setConvBusy] = useState(false);
@@ -320,7 +321,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
       const rows = det.lines.map((l) => {
         const ordered = Number(l.qty); const delivered = delMap[l.id ?? -1] ?? 0;
         const remaining = Math.max(0, Math.round((ordered - delivered) * 1000) / 1000);
-        return { lineId: l.id ?? 0, description: l.description ?? "", ordered, delivered, remaining, qty: remaining, rate: Number(l.rate) };
+        return { itemId: l.itemId, itemType: l.itemType, lineId: l.id ?? 0, description: l.description ?? "", ordered, delivered, remaining, qty: remaining, rate: Number(l.rate) };
       });
       if (!rows.some((r) => r.remaining > 0)) {
         return setMsg(`!${d.docNo} پہلے ہی مکمل ${CONVERT[d.docType].target} ہو چکا ہے — کوئی qty باقی نہیں (fully invoiced).`);
@@ -336,8 +337,8 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
     if (!lines.length) return setMsg("!کم از کم ایک لائن کی qty درج کریں");
     setConvBusy(true);
     try {
-      const res = await api<{ document: Doc }>("/api/documents", { method: "POST", body: JSON.stringify({ action: "convert", id: convDoc.id, target: CONVERT[convDoc.docType].target, lines }) });
-      setConvDoc(null); reload(); setMsg(`Created ${res.document.docNo} ✓`);
+      const res = await api<{ document: Doc; stockWarnings?: string[] }>("/api/documents", { method: "POST", body: JSON.stringify({ action: "convert", id: convDoc.id, target: CONVERT[convDoc.docType].target, lines }) });
+      setConvDoc(null); reload(); reloadItems(); reloadWhStock(); setMsg(`Created ${res.document.docNo} ✓${res.stockWarnings?.length ? " · ⚠ " + res.stockWarnings.join("; ") : ""}`);
       setViewKind("doc"); setView(await api(`/api/documents?id=${res.document.id}`));
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Convert failed")); }
     finally { setConvBusy(false); }
@@ -434,12 +435,13 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
 
   // Live guards (server enforces the same rules on save):
   //  - sale rate must not drop below the item's purchase (cost) rate
-  //  - SINV/POS quantity must not exceed saleable stock (unless privileged)
-  const isStockOutSale = docType === "SINV" || docType === "POS";
-  const { data: whStockData } = useApi<{ rows: Array<{ id: number; stock: number }> }>(isStockOutSale && h.warehouseId ? `/api/reports?type=stockStatus&warehouseId=${h.warehouseId}` : null);
+  //  - SINV/POS may sell beyond stock; show live selected-warehouse warnings.
+  const isStockOutSale = isAdvanceSale(docType);
+  const stockWarehouse = convDoc && CONVERT[convDoc.docType]?.target === "SINV" ? String(convDoc.warehouseId ?? "") : isStockOutSale ? h.warehouseId : "";
+  const { data: whStockData, loading: whStockLoading, error: whStockError, reload: reloadWhStock } = useApi<{ items: Array<{ id: number; stock: number }> }>(stockWarehouse ? `/api/items?warehouseId=${stockWarehouse}` : null);
   const whStock = useMemo(() => {
     const m: Record<number, number> = {};
-    for (const r of whStockData?.rows ?? []) m[r.id] = r.stock;
+    for (const r of whStockData?.items ?? []) m[r.id] = r.stock;
     return m;
   }, [whStockData]);
   const { rateIssues, stockIssues } = useMemo(() => {
@@ -455,21 +457,30 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
         if (eff < cost - 0.005) rate[idx] = `خرچ سے کم! Cost Rs ${cost}`;
       });
     }
-    if (isStockOutSale) {
-      const want: Record<number, number> = {};
-      for (const l of lines) if (l.itemId && l.itemType !== "services" && Number(l.qty) > 0) want[l.itemId] = (want[l.itemId] ?? 0) + Number(l.qty);
-      for (const [iid, need] of Object.entries(want)) {
-        const id = Number(iid);
-        const base = whStockData ? (whStock[id] ?? 0) : Number(itemById.get(id)?.stock ?? 0);
-        const avail = Math.round((base + (origQty[id] ?? 0)) * 100) / 100;
-        if (need > avail + 0.001) {
-          const m = canExceedStock ? `⚠️ اسٹاک سے زیادہ — دستیاب: ${avail} (آپ کے پاس حق ہے)` : `⛔ اسٹاک میں صرف ${avail} ہے`;
-          lines.forEach((l, idx) => { if (l.itemId === id && !stock[idx]) stock[idx] = m; });
-        }
+    if (isStockOutSale && h.warehouseId && whStockData && !whStockLoading && !whStockError) {
+      for (const [id, need] of requestedStock(docType, lines)) {
+        const base = whStock[id];
+        if (base === undefined) continue;
+        const avail = base + (String(origWarehouse) === h.warehouseId ? (origQty[id] ?? 0) : 0);
+        const shortage = stockShortage(avail, need);
+        if (shortage) lines.forEach((l, idx) => {
+          if (l.itemId === id && l.itemType !== "services") stock[idx] = shortageMessage(itemById.get(id)?.code ?? id, shortage);
+        });
       }
     }
     return { rateIssues: rate, stockIssues: stock };
-  }, [lines, docType, itemData, whStock, whStockData, origQty, canExceedStock, isStockOutSale]);
+  }, [lines, docType, itemData, whStock, whStockData, whStockLoading, whStockError, h.warehouseId, origQty, origWarehouse, isStockOutSale]);
+  const conversionShortages = useMemo(() => {
+    const warnings = new Map<number, string>();
+    if (convDoc && CONVERT[convDoc.docType]?.target === "SINV" && whStockData && !whStockLoading && !whStockError) {
+      for (const [id, need] of requestedStock("SINV", convRows)) {
+        if (whStock[id] === undefined) continue;
+        const shortage = stockShortage(whStock[id], need);
+        if (shortage) warnings.set(id, shortageMessage(itemData?.items.find(i => i.id === id)?.code ?? id, shortage));
+      }
+    }
+    return warnings;
+  }, [convDoc, convRows, whStockData, whStockLoading, whStockError, whStock, itemData]);
   const partyOptions: SearchOption[] = (partyData?.parties ?? []).map((p) => ({
     value: p.id,
     label: `${p.name} [${FILER_BADGE[p.filerStatus] ?? p.filerStatus}${p.salesTaxRegistered ? ", ST-Reg" : ""}]`,
@@ -723,7 +734,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
                           )}
                           <td className="px-1 py-0.5">
                             <input type="number" min={0} max={isRet && retRem && l.itemId ? retRem[l.itemId]?.qty : undefined} className={cellNumCls} value={l.qty} onChange={(e) => { const v = Number(e.target.value); const rem = isRet && l.itemId ? retRem?.[l.itemId] : undefined; patch({ qty: rem ? Math.min(v, rem.qty) : v }); }} />
-                            {stockIssues[i] && <div className="whitespace-nowrap text-[10px] font-bold text-rose-600">{stockIssues[i]}</div>}
+                            {stockIssues[i] && <div className="text-[10px] font-bold text-amber-800" role="status">⚠ {stockIssues[i]}</div>}
                           </td>
                           <td className="px-1 py-0.5">
                             <input type="number" min={0} step="0.01" className={cellNumCls} value={l.rate} onChange={(e) => patch({ rate: Number(e.target.value) })} />
@@ -899,6 +910,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
               )}
             </div>
           </div>
+          {isStockOutSale && h.warehouseId && (whStockLoading || whStockError) && <p className="text-xs text-amber-800">Stock preview {whStockLoading ? "loading…" : "unavailable"}; actual stock is checked on save.</p>}
           <div className="flex justify-end gap-2 pt-2">
             <Btn small tone="ghost" onClick={() => setShow(false)}>Cancel</Btn>
             <Btn small tone="success" onClick={save}>{isAdj ? "💾 Post Adjustment" : "💾 Save & Post"}</Btn>
@@ -914,7 +926,7 @@ export function DocManager({ docType, title, icon, showConvert = true }: { docTy
           <Table head={["Item", "Ordered", "Delivered", "Remaining", "اس بار Qty", "Rate"]}>
             {convRows.map((r, i) => (
               <tr key={r.lineId} className={r.remaining <= 0 ? "opacity-50" : ""}>
-                <td className="px-3 py-2.5 text-sm font-medium">{r.description || "—"}</td>
+                <td className="px-3 py-2.5 text-sm font-medium">{r.description || "—"}{r.itemId && r.itemType !== "services" && conversionShortages.has(r.itemId) && <div role="status" className="text-xs text-amber-800">⚠ {conversionShortages.get(r.itemId)}</div>}</td>
                 <td className="px-3 py-2.5 text-right text-sm">{r.ordered}</td>
                 <td className="px-3 py-2.5 text-right text-sm text-emerald-700">{r.delivered}</td>
                 <td className="px-3 py-2.5 text-right text-sm font-bold text-indigo-700">{r.remaining}</td>

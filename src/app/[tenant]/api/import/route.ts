@@ -356,7 +356,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       if(!response.ok){if(info.duplicate&&info.localNo){duplicate++;results.push({externalRef,sourceNo,rowNos,localNo:info.localNo,status:"duplicate",message:"Identical source transaction already posted"});continue;}throw new Error(info.error||"Transaction rejected");}
       const localNo=info.document?.docNo??info.voucher?.voucherNo;
       if(!localNo)throw new Error("Posting returned no local reference; check the import receipt before retrying.");
-      ok++;results.push({externalRef,sourceNo,rowNos,localNo,status:"imported",message:sourceNo&&sourceNo!==localNo?"Source number mapped to a unique ERP number":undefined});
+      ok++;results.push({externalRef,sourceNo,rowNos,localNo,status:"imported",message:[sourceNo&&sourceNo!==localNo?"Source number mapped to a unique ERP number":"", ...(Array.isArray(info.stockWarnings)?info.stockWarnings:[])].filter(Boolean).join("; ")||undefined});
     }catch(e){
       const msg=e instanceof Error?e.message:"Transaction failed";
       const safe=/failed query|params:|select .* from|insert into/i.test(msg)?"Transaction rejected; check values and configuration":msg;

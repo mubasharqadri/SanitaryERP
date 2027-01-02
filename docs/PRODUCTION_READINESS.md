@@ -26,3 +26,25 @@
 ## Capacity and dependency notes
 Database-side grouped aggregates avoid per-party repeated queries and large history materialization; customer/vendor list uses server-side pagination and debounced search. The five composite indexes support scoped report/ledger filters. For six-figure catalogs introduce remote typeahead for all selectors; for very large exports introduce asynchronous jobs or streaming and an audit trail. Establish baseline and p95 under realistic concurrent traffic before choosing Neon compute/region and Vercel plan. Local PGlite benchmark is not a claim about live internet response speed.
 Production dependency audit must be clean, and CI must pass lint, typecheck, regression tests and production build. Drizzle Kit's transitive development-only deprecated loader remains pending an upstream stable fix; do not force an incompatible ORM downgrade. Keep lockfile pinned, schedule dependency review and use the audit result rather than implying perpetual immunity.
+
+### Advance sales and negative stock
+
+Sales invoices and POS may be posted by users who already have the appropriate
+Create/Edit permission even when the selected warehouse has insufficient
+saleable stock. The editor/cart shows available quantity, total requested
+quantity (including repeated lines), and projected signed balance. The
+posting API returns the authoritative stock warnings calculated inside the
+existing stock transaction; order-to-invoice conversion and financial imports
+use the same policy. A warning does not prevent posting.
+
+Example: stock 0, sell 5 → stock -5; purchase 8 in the same warehouse → stock
+3. Purchases in a different warehouse do not settle the original warehouse
+shortage. Stock Status and Item Ledger retain real signed balances.
+No stock movement or accounting voucher is fabricated; existing tax,
+sale-below-cost, warehouse, reference, return-limit, and authorization checks
+remain in force. The negative_stock Edit permission still governs purchase
+returns and stock-out adjustments. No database migration is required.
+
+A posted invoice is financially recognized under the application's existing
+accounting policy; an order/quotation remains the appropriate option when
+financial recognition must wait until delivery.
