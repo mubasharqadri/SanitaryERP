@@ -6,7 +6,6 @@ import { NextResponse } from "next/server";
 import { db, type DbExecutor } from "@/db";
 import { documents, documentLines, items, parties, stockLedger, vouchers, voucherLines } from "@/db/schema";
 import { eq, and, desc, inArray, sql } from "drizzle-orm";
-import { can } from "@/lib/auth";
 import { requireTenantUser } from "@/lib/tenant";
 import { ensureSeed } from "@/lib/seed";
 import { num, todayISO } from "@/lib/utils";
@@ -14,8 +13,9 @@ import { nextDocNo, computeTotals, postStock, postFinancialVoucher, deleteDocume
 import { getTaxSettings, aitRateFor, computeInvoiceTax, validateNTN, validateSTRN, type AitSection, type FilerStatus } from "@/lib/tax";
 import { getFbrSettings } from "@/lib/fbr";
 import { claimImportPosting, completeImportPosting, importPostingErrorResponse, getImportPosting } from "@/lib/import-posting";
-import { defaultAitSection, hasDocumentLineIdentity, requiresStockWarehouse } from "@/lib/document-validation";
+import { defaultAitSection, hasDocumentLineIdentity } from "@/lib/document-validation";
 import { syncDocument } from "@/app/[tenant]/api/fbr/route";
+import { validateSaleLineRules } from "@/lib/sale-line-rules";
 import { scopedWhere, resolveWriteScope, type ScopedUser } from "@/lib/scope";
 
 const STOCK_DIR: Record<string, "in" | "out" | "none"> = {
@@ -98,98 +98,6 @@ async function validateReturnCaps(docType: string, linkedInvoiceId: number | nul
   return null;
 }
 
-
-const SALE_RATE_DOCS = ["QUOT", "SO", "SINV", "POS"];
-const STOCK_OUT_SALES = ["SINV", "POS", "PRET", "ADJ"];
-
-type SaleLineLike = { itemId?: number | null; qty: number; rate: number; amount?: number; itemType?: string; adjDirection?: string };
-
-/** Saleable stock per item (optionally in one warehouse): ledger movements
- *  (damaged/broken returns excluded, mirroring stockMap) plus opening stock
- *  attributed to the item's home warehouse. */
-async function availableStockByItem(itemIds: number[], warehouseId: number | null, companyId: number | null, executor:DbExecutor=db) {
-  const map = new Map<number, number>();
-  if (!itemIds.length) return map;
-  const itemRows = await executor.select({ id: items.id, openingStock: items.openingStock, warehouseId: items.warehouseId })
-    .from(items).where(inArray(items.id, itemIds));
-  const ledgerConds = [inArray(stockLedger.itemId, itemIds)];
-  if (companyId != null) ledgerConds.push(eq(stockLedger.companyId, companyId));
-  if (warehouseId != null) ledgerConds.push(eq(stockLedger.warehouseId, warehouseId));
-  const moves = await executor.select().from(stockLedger).where(and(...ledgerConds));
-  for (const it of itemRows) map.set(it.id, 0);
-  for (const m of moves) {
-    if (!m.itemId || !map.has(m.itemId)) continue;
-    const isLoss = m.docType === "SRET" && (m.returnCondition === "damaged" || m.returnCondition === "broken");
-    map.set(m.itemId, round2((map.get(m.itemId) ?? 0) + (isLoss ? 0 : num(m.qtyIn) - num(m.qtyOut))));
-  }
-  for (const it of itemRows) {
-    const attributed = warehouseId == null || it.warehouseId === warehouseId;
-    if (attributed) map.set(it.id, round2((map.get(it.id) ?? 0) + num(it.openingStock)));
-  }
-  return map;
-}
-
-/**
- * Sales-document guards:
- *  - QUOT / SO / SINV / POS: the effective sale rate (after line discount)
- *    must not fall below the item's purchase (cost) rate.
- *  - Sales, purchase returns and stock-out adjustments: quantity must not exceed saleable stock in the document
- *    warehouse unless the user holds the negative_stock (Edit) right.
- * ownDocId (edit): this document's existing lines are added back to the
- * available stock because its deduction is already in the ledger.
- */
-async function validateSaleLineRules(opts: {
-  docType: string; lines: SaleLineLike[]; warehouseId: number | null; companyId: number | null;
-  user: { id: number; username: string; role: string }; ownDocId?: number;
-}, executor:DbExecutor=db): Promise<string | null> {
-  const { docType, lines } = opts;
-  if (requiresStockWarehouse(docType, lines) && (!opts.warehouseId || !Number.isSafeInteger(opts.warehouseId) || opts.warehouseId < 1)) return "Warehouse required for stock movement. Select the actual warehouse before posting.";
-  const itemIds = [...new Set(lines.map((l) => l.itemId).filter((x): x is number => !!x))];
-  if (!itemIds.length) return null;
-  const itemRows = await executor.select({ id: items.id, code: items.code, name: items.name, costPrice: items.costPrice })
-    .from(items).where(inArray(items.id, itemIds));
-  const itemMap = new Map(itemRows.map((r) => [r.id, r]));
-
-  if (SALE_RATE_DOCS.includes(docType)) {
-    for (const l of lines) {
-      if (!l.itemId || !(num(l.qty) > 0)) continue;
-      const it = itemMap.get(l.itemId);
-      if (!it) continue;
-      const cost = num(it.costPrice);
-      if (cost <= 0) continue;
-      const effRate = l.amount != null ? round2(num(l.amount) / num(l.qty)) : round2(num(l.rate));
-      if (effRate < cost - 0.005) {
-        return `Sale rate خرچ (Purchase Rate) سے کم نہیں ہو سکتا: ${it.code} — ${it.name} کی purchase rate Rs ${cost} ہے، آپ نے Rs ${effRate} درج کی۔`;
-      }
-    }
-  }
-
-  if (STOCK_OUT_SALES.includes(docType)) {
-    const want = new Map<number, number>();
-    for (const l of lines) {
-      if (!l.itemId || l.itemType === "services" || !(num(l.qty) > 0) || (docType === "ADJ" && l.adjDirection !== "out")) continue;
-      want.set(l.itemId, round2((want.get(l.itemId) ?? 0) + num(l.qty)));
-    }
-    if (!want.size) return null;
-    const avail = await availableStockByItem([...want.keys()], opts.warehouseId, opts.companyId,executor);
-    if (opts.ownDocId) {
-      const own = await executor.select({ itemId: stockLedger.itemId, qtyOut: stockLedger.qtyOut })
-        .from(stockLedger).where(and(eq(stockLedger.documentId, opts.ownDocId), eq(stockLedger.warehouseId, opts.warehouseId!)));
-      for (const o of own) {
-        if (o.itemId) avail.set(o.itemId, round2((avail.get(o.itemId) ?? 0) + num(o.qtyOut)));
-      }
-    }
-    for (const [iid, need] of want) {
-      const have = avail.get(iid) ?? 0;
-      if (need > have + 0.001) {
-        if (await can(opts.user as never, "negative_stock", "edit",executor)) continue;
-        const it = itemMap.get(iid);
-        return `Qty دستیاب اسٹاک سے زیادہ ہے: ${it?.code ?? iid} — ${it?.name ?? ""} اسٹاک میں ${have} ہے، آپ نے ${need} درج کی۔ (اسٹاک سے زیادہ فروخت کے لیے negative_stock کا حق چاہیے — Settings → Permissions)`;
-      }
-    }
-  }
-  return null;
-}
 
 async function handleGET(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
   const { tenant } = await ctx.params;
@@ -369,6 +277,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
 
     const date = todayISO();
     let newDoc: typeof documents.$inferSelect;
+    const stockWarnings: string[] = [];
     try {
       newDoc = await db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext('erp-stock'), ${writeScope.companyId})`);
@@ -376,7 +285,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       const locked=(await tx.select({updatedAt:documents.updatedAt,status:documents.status}).from(documents).where(eq(documents.id,srcId)).for("update").limit(1))[0];
       const current=await tx.select({id:documents.id}).from(documents).where(and(eq(documents.convertedFromId, srcId),sql`${documents.status} != 'Cancelled'`));
       if(!locked || locked.status!==src[0].status || locked.updatedAt.getTime()!==src[0].updatedAt.getTime() || current.length!==convDocs.length || current.some(c=>!convDocs.some(d=>d.id===c.id))) throw new Error("Order changed. Reload it before converting.");
-      const recheck=await validateSaleLineRules({docType:target,lines:selected.map((x,i)=>({itemId:x.src.itemId,qty:x.qty,rate:num(x.src.rate),amount:built[i].amount,itemType:x.src.itemType??undefined})),warehouseId:src[0].warehouseId,companyId:writeScope.companyId,user},tx);
+      const recheck=await validateSaleLineRules({docType:target,lines:selected.map((x,i)=>({itemId:x.src.itemId,qty:x.qty,rate:num(x.src.rate),amount:built[i].amount,itemType:x.src.itemType??undefined})),warehouseId:src[0].warehouseId,companyId:writeScope.companyId,user,stockWarnings},tx);
       if(recheck) throw new Error(recheck);
       const docNo = await nextDocNo(target, date, tx);
       const dRows = await tx.insert(documents).values({
@@ -426,7 +335,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
     } catch (e) {
       return documentSaveError(e);
     }
-    return NextResponse.json({ document: newDoc, partial: !completesAll });
+    return NextResponse.json({ document: newDoc, partial: !completesAll, stockWarnings });
   }
 
   if (body.action === "status") {
@@ -547,12 +456,13 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
   if (saleErr) return NextResponse.json({ error: saleErr }, { status: 400 });
 
   let doc: typeof documents.$inferSelect;
+  const stockWarnings: string[] = [];
   try {
     doc = await db.transaction(async (tx) => {
     const importId=await claimImportPosting(tx,docType.toLowerCase(),writeScope,user.id);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('erp-stock'), ${writeScope.companyId})`);
     const checkReturn=await validateReturnCaps(docType,linkedInvoiceId,partyId,lines,undefined,tx);
-    const checkStock=await validateSaleLineRules({docType,lines,warehouseId:h.warehouseId?Number(h.warehouseId):null,companyId:writeScope.companyId,user},tx);
+    const checkStock=await validateSaleLineRules({docType,lines,warehouseId:h.warehouseId?Number(h.warehouseId):null,companyId:writeScope.companyId,user,stockWarnings},tx);
     if(checkReturn||checkStock) throw new Error(checkReturn||checkStock||"Invalid stock");
     const docNo = await nextDocNo(docType, date, tx);
     const dRows = await tx.insert(documents).values({
@@ -630,9 +540,9 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       fbrResult = { ok: false, errors: [e instanceof Error ? e.message : "FBR auto-sync failed"] };
     }
     const refreshed = await db.select().from(documents).where(eq(documents.id, doc.id)).limit(1);
-    if (refreshed[0]) return NextResponse.json({ document: refreshed[0], netPayable, fbr: fbrResult });
+    if (refreshed[0]) return NextResponse.json({ document: refreshed[0], netPayable, fbr: fbrResult, stockWarnings });
   }
-  return NextResponse.json({ document: doc, netPayable, fbr: fbrResult });
+  return NextResponse.json({ document: doc, netPayable, fbr: fbrResult, stockWarnings });
 }
 
 async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }> }) {
@@ -754,13 +664,14 @@ async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }
     ? (await db.select({ itemId: documentLines.itemId }).from(documentLines).where(eq(documentLines.documentId, id))).map((r) => r.itemId ?? 0)
     : [];
 
+  const stockWarnings: string[] = [];
   try {
     await db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('erp-stock'), ${writeScope.companyId})`);
     const current=(await tx.select({updatedAt:documents.updatedAt}).from(documents).where(eq(documents.id,id)).for("update").limit(1))[0];
     if(!current || current.updatedAt.getTime()!==oldDoc.updatedAt.getTime()) throw new Error("Document changed. Reload before saving.");
     const checkReturn=await validateReturnCaps(docType,linkedInvoiceId,partyId,lines,id,tx);
-    const checkStock=await validateSaleLineRules({docType,lines,warehouseId:h.warehouseId?Number(h.warehouseId):null,companyId:writeScope.companyId,user,ownDocId:id},tx);
+    const checkStock=await validateSaleLineRules({docType,lines,warehouseId:h.warehouseId?Number(h.warehouseId):null,companyId:writeScope.companyId,user,ownDocId:id,stockWarnings},tx);
     if(checkReturn||checkStock) throw new Error(checkReturn||checkStock||"Invalid stock");
     // Revert/Delete old lines, stock ledger & vouchers
     await tx.delete(stockLedger).where(eq(stockLedger.documentId, id));
@@ -843,7 +754,7 @@ async function handlePUT(req: Request, ctx: { params: Promise<{ tenant: string }
   } catch (e) {
     return documentSaveError(e);
   }
-  return NextResponse.json({ ok: true, grandTotal, netPayable:first.netPayable });
+  return NextResponse.json({ ok: true, grandTotal, netPayable:first.netPayable, stockWarnings });
 }
 
 async function handleDELETE(req: Request, ctx: { params: Promise<{ tenant: string }> }) {

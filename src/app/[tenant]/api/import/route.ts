@@ -2,13 +2,14 @@ import { POST as saveDocument } from "@/app/[tenant]/api/documents/route";
 import { POST as savePayment } from "@/app/[tenant]/api/payments/route";
 import { POST as saveVoucher } from "@/app/[tenant]/api/vouchers/route";
 import { importFingerprint, runImportPosting } from "@/lib/import-posting";
-import { csvRows, inspectImportRows, decodeImportFile, assessImportRows, isFinancialImport, importDecimal, validateImportDate, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GROUPS, MAX_IMPORT_ROWS } from "@/lib/bulk-import";
+import { csvRows, inspectImportRows, decodeImportFile, assessImportRows, isFinancialImport, importDecimal, importOpeningStock, validateImportDate, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GROUPS, MAX_IMPORT_ROWS } from "@/lib/bulk-import";
 import { isLookupImportEntity, parseLookupImport } from "@/lib/lookup-import";
 import { TEMPLATES, validateImportHeaders, masterImportRowError, financialImportRowError } from "@/lib/import-templates";
 import { masterImportError } from "@/lib/import-errors";
 import { insertLookupImport } from "@/lib/lookup-import-db";
 import { lookupTemplateXlsx } from "@/lib/lookup-template";
 import { validateVoucherLines } from "@/lib/financial-validation";
+import { can } from "@/lib/auth";
 import { permitted, forbidden, documentPermission } from "@/lib/authorization";
 import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
@@ -156,7 +157,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
           if (entity === "item") {
             const code = col(r, "code");
             if (!code) throw new Error("code required");
-            const opening=masterDecimal(r,"openingStock");const whCode=col(r,"warehouseCode");const home=whCode?masterWarehouses.find(w=>w.code===whCode):masterWarehouses.length===1?masterWarehouses[0]:undefined;
+            const opening=importOpeningStock(col(r,"openingStock"));const whCode=col(r,"warehouseCode");const home=whCode?masterWarehouses.find(w=>w.code===whCode):masterWarehouses.length===1?masterWarehouses[0]:undefined;
             if(whCode&&!home)throw new Error("Warehouse not found in current branch");
             const itemScope = scopedWhere(scopedUser, items.companyId, items.branchId, { allowCompanyWide: true });
             const exists = await tx.select().from(items).where(and(eq(items.code, code), itemScope)).limit(1);
@@ -175,7 +176,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
               active: !/^(false|0|no)$/i.test(col(r, "active")),
             };
             if (exists[0]) {
-              if(!(await permitted(user,"items","edit")))throw new Error("Updating an existing item requires Edit permission");
+              if(!(await can(user,"items","edit",tx)))throw new Error("Updating an existing item requires Edit permission");
               // Opening quantities belong to the original warehouse; never reset or relocate historical stock via master import.
               if(col(r,"openingStock")&&opening!==num(exists[0].openingStock))throw new Error("Existing opening stock cannot be changed by bulk import; use Stock Adjustment");
               if(whCode&&home?.id!==exists[0].warehouseId)throw new Error("Existing warehouse cannot be changed by bulk import; review stock first");
@@ -183,8 +184,9 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
               await tx.update(items).set(updates).where(and(eq(items.id, exists[0].id), itemScope));
               successMessage = "Existing item updated";
             } else {
-              if(opening>0&&!home)throw new Error("warehouseCode is required for opening stock");
+              if(opening!==0&&!home)throw new Error("warehouseCode is required for nonzero opening stock (positive or negative)");
               await tx.insert(items).values({ ...vals, warehouseId:home?.id??null, companyId: writeScope.companyId, branchId: writeScope.branchId });
+              if(opening<0)successMessage = `Negative opening stock ${opening} imported in warehouse ${home!.code}; replenishment required.`;
             }
           } else if (entity === "salesman") {
             await tx.insert(salesmen).values({
@@ -356,7 +358,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
       if(!response.ok){if(info.duplicate&&info.localNo){duplicate++;results.push({externalRef,sourceNo,rowNos,localNo:info.localNo,status:"duplicate",message:"Identical source transaction already posted"});continue;}throw new Error(info.error||"Transaction rejected");}
       const localNo=info.document?.docNo??info.voucher?.voucherNo;
       if(!localNo)throw new Error("Posting returned no local reference; check the import receipt before retrying.");
-      ok++;results.push({externalRef,sourceNo,rowNos,localNo,status:"imported",message:sourceNo&&sourceNo!==localNo?"Source number mapped to a unique ERP number":undefined});
+      ok++;results.push({externalRef,sourceNo,rowNos,localNo,status:"imported",message:[sourceNo&&sourceNo!==localNo?"Source number mapped to a unique ERP number":"", ...(Array.isArray(info.stockWarnings)?info.stockWarnings:[])].filter(Boolean).join("; ")||undefined});
     }catch(e){
       const msg=e instanceof Error?e.message:"Transaction failed";
       const safe=/failed query|params:|select .* from|insert into/i.test(msg)?"Transaction rejected; check values and configuration":msg;

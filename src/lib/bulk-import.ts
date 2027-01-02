@@ -224,13 +224,20 @@ export function validateImportDate(value:string,label="Date"):string {
   if(!/^\d{4}-\d{2}-\d{2}$/.test(value)||!Number.isFinite(Date.parse(value+"T00:00:00Z"))||new Date(value+"T00:00:00Z").toISOString().slice(0,10)!==value)throw new Error(label+" must be a valid YYYY-MM-DD date");
   return value;
 }
-export function importDecimal(value:string,label:string,options:{optional?:boolean;positive?:boolean;max?:number;scale?:number}={}):number {
+export function importDecimal(value:string,label:string,options:{optional?:boolean;positive?:boolean;max?:number;scale?:number;allowNegative?:boolean}={}):number {
   if(!value&&options.optional)return 0;
   const scale=options.scale??2;
-  if(!new RegExp("^\\d+(?:\\.\\d{1,"+scale+"})?$").test(value))throw new Error(label+" must be a nonnegative decimal (max "+scale+" decimal places)");
+  const signed=options.allowNegative===true&&!options.positive;
+  if(!new RegExp("^"+(signed?"-?":"")+"\\d+(?:\\.\\d{1,"+scale+"})?$").test(value))throw new Error(label+" must be a "+(signed?"signed":"nonnegative")+" decimal (max "+scale+" decimal places)");
   const n=Number(value);
-  if(!Number.isFinite(n)||n>(options.max??999999999999.99)||(options.positive&&n<=0))throw new Error(label+" is out of range");
-  return n;
+  if(!Number.isFinite(n)||Math.abs(n)>(options.max??999999999999.99)||(options.positive&&n<=0))throw new Error(label+" is out of range");
+  return n===0?0:n;
+}
+
+/** Only item opening inventory is a signed quantity. Prices, tax, payments,
+ * voucher debit/credit and document quantities keep their own existing rules. */
+export function importOpeningStock(value:string):number {
+  return importDecimal(value,"openingStock",{optional:true,allowNegative:true});
 }
 /** Never split the rows constituting a voucher or invoice across requests. */
 export function splitImportBatches(text: string, entity: string): string[] {

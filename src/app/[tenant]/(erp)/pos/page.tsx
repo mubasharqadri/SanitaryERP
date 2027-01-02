@@ -1,4 +1,5 @@
 "use client";
+import { stockShortage, shortageMessage } from "@/lib/stock-shortage";
 import { useMemo, useRef, useState } from "react";
 import { api, useApi, PageHead, Btn, inputCls, money, Badge, Modal, FbrStatusBadge, useToast, usePrintContext } from "@/components/erp";
 
@@ -22,7 +23,7 @@ export default function PosPage() {
   const [warehouseChoice, setWarehouseChoice] = useState("");
   const activeWarehouses = (warehouseData?.rows ?? []).filter(w=>w.active);
   const warehouseId = warehouseChoice || (activeWarehouses.length === 1 ? String(activeWarehouses[0].id) : "");
-  const { data, reload } = useApi<{ items: Item[] }>(warehouseId ? "/api/items?warehouseId="+encodeURIComponent(warehouseId) : null);
+  const { data, loading: stockLoading, error: stockError, reload } = useApi<{ items: Item[] }>(warehouseId ? "/api/items?warehouseId="+encodeURIComponent(warehouseId) : null);
   const [taxOn, setTaxOn] = useState(true);
   const [receipt, setReceipt] = useState<{
     docId: number; docNo: string; lines: CartLine[]; subtotal: number; salesTax: number; furtherTax: number;
@@ -55,7 +56,6 @@ export default function PosPage() {
   const paidAmount = payMode === "credit" ? 0 : Math.min(tenderedNum, total);
 
   function addItem(it: Item, qty = 1) {
-    if (it.stock <= 0) { setMsg(`!${it.code} is out of stock`); return; }
     setCart((c) => {
       const f = c.find((l) => l.item.id === it.id);
       if (f) return c.map((l) => l.item.id === it.id ? { ...l, qty: l.qty + qty } : l);
@@ -64,6 +64,7 @@ export default function PosPage() {
   }
 
   function scan() {
+    if (stockLoading || stockError || !warehouseId) return setMsg("!Wait for selected warehouse stock to load");
     const code = barcode.trim().toLowerCase();
     if (!code) return;
     const it = (data?.items ?? []).find((i) => i.barcode?.toLowerCase() === code || i.code.toLowerCase() === code)
@@ -77,7 +78,7 @@ export default function PosPage() {
     if (!cart.length) return setMsg("!Cart is empty");
     if (!warehouseId) return setMsg("!Select the warehouse for this POS sale");
     try {
-      const res = await api<{ document: { id: number; docNo: string; subtotal: string; salesTax: string; furtherTax: string; grandTotal: string; fbrStatus: string; fbrInvoiceNo: string | null; fbrUsin: string | null; fbrQr: string | null }; fbr?: { ok: boolean; fbrInvoiceNo?: string; errors?: string[] } }>("/api/documents", {
+      const res = await api<{ document: { id: number; docNo: string; subtotal: string; salesTax: string; furtherTax: string; grandTotal: string; fbrStatus: string; fbrInvoiceNo: string | null; fbrUsin: string | null; fbrQr: string | null }; stockWarnings?: string[]; fbr?: { ok: boolean; fbrInvoiceNo?: string; errors?: string[] } }>("/api/documents", {
         method: "POST",
         body: JSON.stringify({
           header: {
@@ -96,7 +97,8 @@ export default function PosPage() {
         fbrStatus: d.fbrStatus, fbrInvoiceNo: d.fbrInvoiceNo, fbrUsin: d.fbrUsin, fbrQr: d.fbrQr,
       });
       setCart([]); setTendered(""); reload();
-      if (res.fbr && !res.fbr.ok) setMsg("!FBR auto-sync failed: " + (res.fbr.errors ?? []).join("; "));
+      const notices = [...(res.stockWarnings ?? []), ...(res.fbr && !res.fbr.ok ? ["FBR auto-sync failed: " + (res.fbr.errors ?? []).join("; ")] : [])];
+      if (notices.length) setMsg("Sale saved ✓ · ⚠ " + notices.join("; "));
     } catch (e) { setMsg("!" + (e instanceof Error ? e.message : "Checkout failed")); }
   }
 
@@ -132,11 +134,11 @@ export default function PosPage() {
           {!warehouseId && <p className="rounded border bg-white p-3 text-sm">Select a warehouse to load saleable stock.</p>}
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-4">
             {items.map((it) => (
-              <button key={it.id} onClick={() => addItem(it)} disabled={it.stock <= 0}
+              <button key={it.id} onClick={() => addItem(it)} disabled={stockLoading || !!stockError}
                 className="rounded-xl border bg-white p-3 text-left shadow-sm transition hover:shadow-md disabled:opacity-50">
                 <div className="flex items-start justify-between">
                   <span className="text-2xl">{CAT_EMOJI[it.category] ?? "📦"}</span>
-                  <Badge tone={it.stock <= 0 ? "red" : it.stock <= 5 ? "amber" : "green"}>{it.stock <= 0 ? "Out" : it.stock}</Badge>
+                  <Badge tone={it.stock <= 0 ? "red" : it.stock <= 5 ? "amber" : "green"}>{it.stock <= 0 ? `Out (${it.stock})` : it.stock}</Badge>
                 </div>
                 <div className="mt-1 truncate text-sm font-bold">{it.name}</div>
                 <div className="font-mono text-[11px] text-slate-400">{it.code}</div>
@@ -162,10 +164,13 @@ export default function PosPage() {
             Sales Tax {stRate}% {ftOn && <span className="text-xs text-amber-700">+ Further {ftRate}% (unregistered party)</span>}
           </label>
           <div className="mt-3 max-h-64 space-y-2 overflow-y-auto">
-            {cart.map((l) => (
+            {cart.map((l) => {
+              const fresh = data?.items.find(i => i.id === l.item.id);
+              const shortage = !stockLoading && !stockError && fresh ? stockShortage(fresh.stock, l.qty) : null;
+              return (
               <div key={l.item.id} className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1.5 text-sm">
                 <div className="min-w-0"><div className="truncate font-medium">{l.item.name}</div>
-                <div className="text-xs text-slate-500">Rs {money(l.item.salePrice)} × {l.qty}</div></div>
+                <div className="text-xs text-slate-500">Rs {money(l.item.salePrice)} × {l.qty}</div>{shortage && <div role="status" className="text-xs font-semibold text-amber-800">⚠ {shortageMessage(l.item.code, shortage)}</div>}</div>
                 <div className="flex items-center gap-1">
                   <button className="rounded bg-white border px-1.5" onClick={() => setCart(cart.map((x) => x.item.id === l.item.id ? { ...x, qty: Math.max(1, x.qty - 1) } : x))}>−</button>
                   <span className="w-6 text-center font-bold">{l.qty}</span>
@@ -173,7 +178,7 @@ export default function PosPage() {
                   <button className="ml-1 text-rose-500" onClick={() => setCart(cart.filter((x) => x.item.id !== l.item.id))}>✕</button>
                 </div>
               </div>
-            ))}
+            ); })}
             {cart.length === 0 && <div className="py-8 text-center text-sm text-slate-400">Cart empty — scan or tap items</div>}
           </div>
           <div className="mt-3 border-t pt-3 text-sm">

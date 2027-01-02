@@ -1,5 +1,5 @@
 import { LOOKUP_IMPORT_TEMPLATES, LOOKUP_IMPORT_HEADERS } from "./lookup-import";
-import { importDecimal, validateImportDate, isFinancialImport, type ImportInspection, type ImportDataRow } from "./bulk-import";
+import { importDecimal, importOpeningStock, validateImportDate, isFinancialImport, type ImportInspection, type ImportDataRow } from "./bulk-import";
 
 export const TEMPLATES: Record<string, { headers: string[]; sample: string[] }> = {
   item: {
@@ -142,7 +142,10 @@ export function masterImportRowError(input: ImportInspection, row: ImportDataRow
     account: ["openingDebit", "openingCredit", "prevYearDebit", "prevYearCredit"],
   };
   try {
-    for (const key of amounts[entity]) importDecimal(get(key), key, { optional: true, scale: key === "taxRate" || key === "commissionRate" ? 3 : 2, max: key === "taxRate" ? 100 : key === "commissionRate" ? 99999.999 : undefined });
+    for (const key of amounts[entity]) {
+      if (entity === "item" && key === "openingStock") importOpeningStock(get(key));
+      else importDecimal(get(key), key, { optional: true, scale: key === "taxRate" || key === "commissionRate" ? 3 : 2, max: key === "taxRate" ? 100 : key === "commissionRate" ? 99999.999 : undefined });
+    }
   } catch (e) { return e instanceof Error ? e.message : "Invalid numeric field"; }
   return undefined;
 }

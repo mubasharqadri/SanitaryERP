@@ -226,7 +226,7 @@ export default function ItemsPage() {
             </div>
             <div className="grid grid-cols-3 gap-3 border-t pt-3">
               <div><span className="text-xs text-slate-500">Opening Stock</span><div className="font-semibold">{viewItem.openingStock}</div></div>
-              <div><span className="text-xs text-slate-500">Current Stock</span><div className="font-extrabold text-emerald-700">{viewItem.stock}</div></div>
+              <div><span className="text-xs text-slate-500">Current Stock</span><div className={`font-extrabold ${viewItem.stock <= 0 ? "text-rose-700" : "text-emerald-700"}`}>{viewItem.stock}</div></div>
               <div><span className="text-xs text-slate-500">Sold (Last 30 days)</span><div className="font-semibold">{viewItem.sold30} {viewItem.unit}</div></div>
             </div>
 

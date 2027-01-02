@@ -284,7 +284,7 @@ function DataUploadForm() {
           <div className="mt-5 border-t pt-3">
             <h4 className="mb-2 text-sm font-bold">Notes per type</h4>
             <div className="grid gap-2 text-xs text-slate-600 sm:grid-cols-2">
-              <div className="rounded-lg bg-slate-50 p-2"><b>Items</b> — code, prices, opening stock, HS code, tax class and multiple picture URLs (comma separated).</div>
+              <div className="rounded-lg bg-slate-50 p-2"><b>Items</b> — code, prices, opening stock (positive or negative, with warehouseCode for nonzero stock), HS code, tax class and multiple picture URLs (comma separated). Existing items retain their original opening stock and warehouse.</div>
               <div className="rounded-lg bg-slate-50 p-2"><b>Brands, Categories, Colors, Sizes, Designs, Units</b> — Import before Items; match the master names in your item file. Existing masters are preserved.</div>
               <div className="rounded-lg bg-slate-50 p-2"><b>Salesmen</b> — pictures column accepts face photo, CNIC front/back, resume URLs.</div>
               <div className="rounded-lg bg-slate-50 p-2"><b>Transactions</b> — Use one unique externalRef per document; repeat it on its lines. Provide warehouseCode for goods. Repeated identical references are skipped.</div>

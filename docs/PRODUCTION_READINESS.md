@@ -4,7 +4,7 @@
 - Download the exact entity template. Keep all headings; the EXAMPLE row is instructional and skipped. Excel users should save as CSV UTF-8 or Unicode Text (tab-separated UTF-16), preserving codes as text and dates as YYYY-MM-DD. Comma, tab and semicolon delimiters are automatically detected from headings regardless of extension. Standard quoted fields and escaped inch marks (e.g. `"Top 24"""` for `Top 24"`) are preserved; invalid encoding is rejected instead of silently replacing Urdu text.
 - Select the file to preflight every source row before posting. Review/filter Ready, Rejected, Not posted, and Example rows; actual database checks distinguish Imported from Duplicate/skipped. Source line numbers include blank, quoted multi-line and example rows. Download the full row-result CSV including original field values, exact rejection reason and source-to-ERP number mapping. Rejected lookup/master rows do not block correctly parsed neighbors. A malformed or unidentified financial row blocks the file; a known invalid reference rejects all lines of that transaction without partially posting it.
 - Do not blindly retry after a disconnected/unknown response: check the register, then re-upload corrected records. Lookup names and financial external references have duplicate protection. Other masters may not be inherently idempotent.
-- Import active master data first: companies/branches/warehouses, accounts, items, customers and vendors. Verify opening balances separately. Existing item opening stock/warehouse cannot be overwritten by import; use the audited stock adjustment workflow.
+- Import active master data first: companies/branches/warehouses, accounts, items, customers and vendors. Verify opening balances separately. New items may import signed opening stock (for example -5 or -2.50) with up to two decimal places. Assign a valid warehouse for every nonzero opening stock. Existing item opening stock/warehouse cannot be overwritten by import; use the audited stock adjustment workflow. Prices, reorder levels and financial debit/credit amounts must remain nonnegative.
 - **Every financial transaction needs stable externalRef.** Repeat it for all lines belonging to the same invoice or manual voucher; use distinct references for distinct invoices even on the same day for the same party. Warehouse code must identify the selected branch's active warehouse (single warehouse may default).
 - Purchase/sales/returns/adjustments go through the standard posting path: document, stock movement, financial voucher and import receipt are one committed transaction. Quotations/orders do not post accounting.
 - Customer receipts/vendor payments and refunds use their own templates. Cash/bank/cheque, discounts and promises are supported. Cheques stay pending until cleared through the existing workflow.
@@ -26,3 +26,25 @@
 ## Capacity and dependency notes
 Database-side grouped aggregates avoid per-party repeated queries and large history materialization; customer/vendor list uses server-side pagination and debounced search. The five composite indexes support scoped report/ledger filters. For six-figure catalogs introduce remote typeahead for all selectors; for very large exports introduce asynchronous jobs or streaming and an audit trail. Establish baseline and p95 under realistic concurrent traffic before choosing Neon compute/region and Vercel plan. Local PGlite benchmark is not a claim about live internet response speed.
 Production dependency audit must be clean, and CI must pass lint, typecheck, regression tests and production build. Drizzle Kit's transitive development-only deprecated loader remains pending an upstream stable fix; do not force an incompatible ORM downgrade. Keep lockfile pinned, schedule dependency review and use the audit result rather than implying perpetual immunity.
+
+### Advance sales and negative stock
+
+Sales invoices and POS may be posted by users who already have the appropriate
+Create/Edit permission even when the selected warehouse has insufficient
+saleable stock. The editor/cart shows available quantity, total requested
+quantity (including repeated lines), and projected signed balance. The
+posting API returns the authoritative stock warnings calculated inside the
+existing stock transaction; order-to-invoice conversion and financial imports
+use the same policy. A warning does not prevent posting.
+
+Example: stock 0, sell 5 → stock -5; purchase 8 in the same warehouse → stock
+3. Purchases in a different warehouse do not settle the original warehouse
+shortage. Stock Status and Item Ledger retain real signed balances.
+No stock movement or accounting voucher is fabricated; existing tax,
+sale-below-cost, warehouse, reference, return-limit, and authorization checks
+remain in force. The negative_stock Edit permission still governs purchase
+returns and stock-out adjustments. No database migration is required.
+
+A posted invoice is financially recognized under the application's existing
+accounting policy; an order/quotation remains the appropriate option when
+financial recognition must wait until delivery.
