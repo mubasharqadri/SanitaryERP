@@ -9,6 +9,7 @@ import { masterImportError } from "@/lib/import-errors";
 import { insertLookupImport } from "@/lib/lookup-import-db";
 import { lookupTemplateXlsx } from "@/lib/lookup-template";
 import { validateVoucherLines } from "@/lib/financial-validation";
+import { can } from "@/lib/auth";
 import { permitted, forbidden, documentPermission } from "@/lib/authorization";
 import { tenantRoute } from "@/lib/tenant";
 import { NextResponse } from "next/server";
@@ -175,7 +176,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
               active: !/^(false|0|no)$/i.test(col(r, "active")),
             };
             if (exists[0]) {
-              if(!(await permitted(user,"items","edit")))throw new Error("Updating an existing item requires Edit permission");
+              if(!(await can(user,"items","edit",tx)))throw new Error("Updating an existing item requires Edit permission");
               // Opening quantities belong to the original warehouse; never reset or relocate historical stock via master import.
               if(col(r,"openingStock")&&opening!==num(exists[0].openingStock))throw new Error("Existing opening stock cannot be changed by bulk import; use Stock Adjustment");
               if(whCode&&home?.id!==exists[0].warehouseId)throw new Error("Existing warehouse cannot be changed by bulk import; review stock first");
