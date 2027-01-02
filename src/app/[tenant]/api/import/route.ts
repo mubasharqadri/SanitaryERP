@@ -2,7 +2,7 @@ import { POST as saveDocument } from "@/app/[tenant]/api/documents/route";
 import { POST as savePayment } from "@/app/[tenant]/api/payments/route";
 import { POST as saveVoucher } from "@/app/[tenant]/api/vouchers/route";
 import { importFingerprint, runImportPosting } from "@/lib/import-posting";
-import { csvRows, inspectImportRows, decodeImportFile, assessImportRows, isFinancialImport, importDecimal, validateImportDate, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GROUPS, MAX_IMPORT_ROWS } from "@/lib/bulk-import";
+import { csvRows, inspectImportRows, decodeImportFile, assessImportRows, isFinancialImport, importDecimal, importOpeningStock, validateImportDate, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GROUPS, MAX_IMPORT_ROWS } from "@/lib/bulk-import";
 import { isLookupImportEntity, parseLookupImport } from "@/lib/lookup-import";
 import { TEMPLATES, validateImportHeaders, masterImportRowError, financialImportRowError } from "@/lib/import-templates";
 import { masterImportError } from "@/lib/import-errors";
@@ -156,7 +156,7 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
           if (entity === "item") {
             const code = col(r, "code");
             if (!code) throw new Error("code required");
-            const opening=masterDecimal(r,"openingStock");const whCode=col(r,"warehouseCode");const home=whCode?masterWarehouses.find(w=>w.code===whCode):masterWarehouses.length===1?masterWarehouses[0]:undefined;
+            const opening=importOpeningStock(col(r,"openingStock"));const whCode=col(r,"warehouseCode");const home=whCode?masterWarehouses.find(w=>w.code===whCode):masterWarehouses.length===1?masterWarehouses[0]:undefined;
             if(whCode&&!home)throw new Error("Warehouse not found in current branch");
             const itemScope = scopedWhere(scopedUser, items.companyId, items.branchId, { allowCompanyWide: true });
             const exists = await tx.select().from(items).where(and(eq(items.code, code), itemScope)).limit(1);
@@ -183,8 +183,9 @@ async function handlePOST(req: Request, ctx: { params: Promise<{ tenant: string 
               await tx.update(items).set(updates).where(and(eq(items.id, exists[0].id), itemScope));
               successMessage = "Existing item updated";
             } else {
-              if(opening>0&&!home)throw new Error("warehouseCode is required for opening stock");
+              if(opening!==0&&!home)throw new Error("warehouseCode is required for nonzero opening stock (positive or negative)");
               await tx.insert(items).values({ ...vals, warehouseId:home?.id??null, companyId: writeScope.companyId, branchId: writeScope.branchId });
+              if(opening<0)successMessage = `Negative opening stock ${opening} imported in warehouse ${home!.code}; replenishment required.`;
             }
           } else if (entity === "salesman") {
             await tx.insert(salesmen).values({

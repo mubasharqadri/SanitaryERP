@@ -1,4 +1,4 @@
-import { assessImportRows, buildImportPlan, inspectImportRows, isFinancialImport, type ImportBatch, type ImportDataRow } from "./bulk-import";
+import { importOpeningStock, assessImportRows, buildImportPlan, inspectImportRows, isFinancialImport, type ImportBatch, type ImportDataRow } from "./bulk-import";
 import { financialImportRowError, masterImportRowError, validateImportHeaders } from "./import-templates";
 import { isLookupImportEntity, parseLookupImport } from "./lookup-import";
 import { validateVoucherLines } from "./financial-validation";
@@ -46,7 +46,9 @@ export function prepareImport(text: string, entity: string) {
       const first = norm ? seenNames.get(norm) : undefined;
       outcomes[row.rowNo] = { status: "ready", message: first !== undefined
         ? "Repeated name: matches source row " + first + ". Existing or repeated names will be skipped without changes."
-        : "File format and local validation passed. Database checks will run on import." };
+        : entity === "item" && importOpeningStock(input.get(row,"openingStock")) < 0
+          ? "Negative opening stock is allowed. Warehouse and existing-item checks will run on import."
+          : "File format and local validation passed. Database checks will run on import." };
       if (norm && first === undefined) seenNames.set(norm, row.rowNo);
     }
   }

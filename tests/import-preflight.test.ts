@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import type { DbExecutor } from "../src/db";
-import { csvRows, decodeImportFile, importRows, inspectImportRows } from "../src/lib/bulk-import";
+import { csvRows, decodeImportFile, importRows, inspectImportRows, importDecimal, importOpeningStock } from "../src/lib/bulk-import";
 import { prepareImport, mergeBatchOutcomes, reportSafeCell } from "../src/lib/import-preflight";
 import { isLookupImportEntity, LOOKUP_IMPORT_TEMPLATES, parseLookupImport } from "../src/lib/lookup-import";
 import { insertLookupImport } from "../src/lib/lookup-import-db";
@@ -118,4 +118,25 @@ test("database error feedback describes conflicts without exposing raw SQL or pa
   const {masterImportError}=await import("../src/lib/import-errors");
   assert.match(masterImportError({cause:{code:"23505"},message:"Failed query: INSERT INTO private params: secret"},"account"),/unique code/);
   assert.doesNotMatch(masterImportError({message:"Failed query: INSERT INTO private params: secret"},"item"),/secret|INSERT INTO/);
+});
+
+
+test("signed item opening stock passes preview and keeps other fields nonnegative", () => {
+  const p = prepareImport("code,name,warehouseCode,openingStock,costPrice,salePrice,reorderLevel\nA,Negative,WH1,-5.25,10,20,1\nB,Zero,WH1,0,10,20,1\nC,Positive,WH1,8,10,20,1\nD,Invalid quantity,WH1,-1.234,10,20,1\nE,Negative cost,WH1,-2,-10,20,1\nF,Negative sale,WH1,-2,10,-20,1\nG,Negative reorder,WH1,-2,10,20,-1\nH,Out of range,WH1,-1000000000000.00,10,20,1", "item");
+  assert.deepEqual(p.plan.batches[0].originalRows, [2,3,4]);
+  assert.match(p.outcomes[2].message, /Negative opening stock is allowed/);
+  assert.deepEqual([...p.plan.failures.keys()], [5,6,7,8,9]);
+  assert.match(p.outcomes[5].message, /openingStock/);
+  assert.match(p.outcomes[6].message, /costPrice/);
+  assert.match(p.outcomes[7].message, /salePrice/);
+  assert.match(p.outcomes[8].message, /reorderLevel/);
+  assert.match(p.outcomes[9].message, /out of range/);
+  assert.equal(importOpeningStock("-999999999999.99"), -999999999999.99);
+  assert.equal(importOpeningStock("-0.00"), 0);
+  assert.equal(importOpeningStock(""), 0);
+  assert.throws(() => importOpeningStock("-1e2"));
+  for (const field of ["qty","debit","credit","amount","rate","taxRate"]) assert.throws(() => importDecimal("-1",field));
+  assert.throws(() => importDecimal("-1","qty",{positive:true,allowNegative:true}));
+  const invoice = prepareImport("externalRef,date,partyName,itemCode,qty,rate\nX,2027-01-02,QA,ITEM,-5,20","sinv");
+  assert.match(invoice.outcomes[2].message,/qty/);
 });
